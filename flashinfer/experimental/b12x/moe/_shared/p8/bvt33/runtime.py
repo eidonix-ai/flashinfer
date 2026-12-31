@@ -338,7 +338,7 @@ class Bvt33ProgramSpec:
     direct_tokens: int = 128
     external_stream_pool: bool = False
     num_atoms: int = 1
-    dual_atom_max_m: int = BVT33_DUAL_ATOM_MAX_TOKENS
+    dual_atom_max_m: int = 4
 
 
 @dataclass(frozen=True)
@@ -2856,7 +2856,7 @@ class Bvt33Pair8kMultiAtomTPMoE:
         *,
         tp_rank: int = 0,
         world_size: int = 1,
-        dual_atom_max_m: int = BVT33_DUAL_ATOM_MAX_TOKENS,
+        dual_atom_max_m: int = 4,
         use_pdl: bool | None = None,
     ):
         atom_tuple = tuple(atoms)
