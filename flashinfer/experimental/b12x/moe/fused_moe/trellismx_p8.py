@@ -125,6 +125,7 @@ from ._impl import (
 )
 from .weights import PreparedExperts
 
+from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kMultiAtomTPMoE
 from b12x.moe._shared.p8.bvt33.tuning import (
     BVT33_BACKEND,
     BVT33_TUNING,
@@ -138,6 +139,7 @@ __all__ = [
     "BVT33_BACKEND",
     "BVT33_TUNING",
     "Bvt33LaunchConfig",
+    "Bvt33Pair8kMultiAtomTPMoE",
     "Bvt33Query",
     "P8_BACKEND",
     "P8_OPTION_ATTRIBUTES",
@@ -152,6 +154,8 @@ __all__ = [
     "TrellisMxP8Unavailable",
     "attach_trellismx_p8_runtime",
     "detach_trellismx_p8_runtime",
+    "bvt33_attachment",
+    "prepare_bvt33_external_experts",
     "prepare_trellismx_p8_external_experts",
     "prepare_trellismx_bvt32_experts",
     "release_trellismx_execution_state",
@@ -886,10 +890,29 @@ def trellismx_p8_attachment(
     """What serves ``experts`` through P8: the live attachment, the inert
     descriptor of a deserialized bundle (``.live`` is False), or ``None``."""
 
+    if isinstance(experts, (TrellisMxP8Attachment, TrellisMxP8Descriptor)):
+        return experts
     impl = experts._impl if isinstance(experts, PreparedExperts) else experts
     representation = getattr(impl, "representation", None)
     value = getattr(representation, "value", None)
     return getattr(value, "p8", None)
+
+
+def bvt33_attachment(
+    experts: PreparedExperts
+    | B12XFP4ExpertWeights
+    | TrellisMxP8Attachment
+    | TrellisMxP8Descriptor
+    | None,
+) -> TrellisMxP8Attachment | TrellisMxP8Descriptor | None:
+    """Return the BVT33 PAIR8K attachment/descriptor serving ``experts``, or ``None``."""
+
+    entry = trellismx_p8_attachment(experts)
+    if entry is None:
+        return None
+    if bool(getattr(entry.program_spec(), "is_bvt33_pair8k", False)):
+        return entry
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -2014,9 +2037,14 @@ def prepare_trellismx_bvt32_experts(
     from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
 
     if bool(getattr(runtime, "is_bvt33_pair8k", False)):
-        from b12x.moe._shared.p8.bvt33.runtime import (
-            BVT33_PROGRAM_FACTORY as _bvt_program_factory,
-        )
+        if int(getattr(runtime, "num_atoms", 1)) > 1:
+            from b12x.moe._shared.p8.bvt33.runtime import (
+                BVT33_MULTI_ATOM_PROGRAM_FACTORY as _bvt_program_factory,
+            )
+        else:
+            from b12x.moe._shared.p8.bvt33.runtime import (
+                BVT33_PROGRAM_FACTORY as _bvt_program_factory,
+            )
     else:
         from b12x.moe._shared.p8.bvt32.runtime import (
             BVT32_PROGRAM_FACTORY as _bvt_program_factory,
@@ -2212,6 +2240,327 @@ def prepare_trellismx_bvt32_experts(
         w2_scale=runtime.w2_row_scales,
         w13_sfb=runtime.w1_row_scales,
         w2_sfb=runtime.w2_row_scales,
+        intermediate_rotations=gate_suh,
+        gate_suh=gate_suh,
+        up_suh=gate_suh,
+        down_svh=down_svh,
+        w13_global_scale=unit,
+        w2_global_scale=unit,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        params_dtype=torch.bfloat16,
+        trellis_bits=plan_bits,
+        trellis_codebook=impl_plan.trellis_codebook,
+        trellis_alphabet=meta.alphabet,
+        per_expert_rates=True,
+        per_expert_assignment_digest=None,
+        trellis_pre_quantized_a=_TRELLISMX_PRE_QUANTIZED_A,
+        boundary=boundary,
+        w13_layout=impl_plan.w13_layout,
+        smallm_exact_scales=None,
+        p8=attachment,
+    )
+    representation = _PreparedWeightRepresentation(
+        quant_mode="w4a8_mx",
+        layout=PreparedWeightLayout.TRELLIS_NATIVE,
+        value=value,
+    )
+    impl = B12XFP4ExpertWeights(
+        plan=impl_plan,
+        a1_gscale=unit,
+        w1_fp4=value.w13,
+        w1_blockscale=value.w13_sfb,
+        w1_alphas=value.w13_global_scale,
+        a2_gscale=unit,
+        w2_fp4=value.w2,
+        w2_blockscale=value.w2_sfb,
+        w2_alphas=value.w2_global_scale,
+        representation=representation,
+    )
+    return PreparedExperts(plan=outer_plan, _impl=impl)
+
+
+def prepare_bvt33_external_experts(
+    runtime: object,
+    metadata: Mapping[str, object] | None = None,
+    *,
+    top_k: int | None = None,
+    routed_scaling_factor: float = 1.0,
+    global_intermediate_size: int | None = None,
+    backend: TrellisMxP8Backend | None = None,
+    allow_resident: bool = False,
+) -> PreparedExperts:
+    """Build and attach a ``PreparedExperts`` bundle from an external-pool BVT33 runtime.
+
+    Accepts either a single-atom ``Bvt33Pair8kNativeTPMoE`` (``C=1``, e.g. ``TP=2 pool``)
+    or a multi-atom ``Bvt33Pair8kMultiAtomTPMoE`` (``C=2``, e.g. ``TP=1 pool`` over
+    canonical ``LCM=2`` atoms). Avoids copying or pinning dynamic ``device_pool`` payload
+    bytes while pinning immutable per-layer rate, offset-table, LUT, and scale handles so
+    ``trellismx_p8_attachment(...)`` / ``bvt33_attachment(...)`` and ``fused_moe.plan_execution``
+    work zero-copy with dynamic pool binding and in-place offset table updates.
+    """
+    import math
+    import uuid
+    from ._impl import PreparedWeightLayout, _TRELLISMX_PRE_QUANTIZED_A
+    from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
+
+    if not bool(getattr(runtime, "is_bvt33_pair8k", False)):
+        raise ValueError(
+            "prepare_bvt33_external_experts requires a Bvt33Pair8kNativeTPMoE or "
+            "Bvt33Pair8kMultiAtomTPMoE runtime"
+        )
+    is_ext = bool(
+        getattr(
+            runtime,
+            "is_external_stream_pool",
+            getattr(runtime, "external_stream_pool", False),
+        )
+    )
+    if not is_ext and not allow_resident:
+        raise ValueError(
+            "prepare_bvt33_external_experts requires a BVT33 runtime constructed with "
+            "external_stream_pool=True"
+        )
+    rsf = float(routed_scaling_factor)
+    if not math.isfinite(rsf):
+        raise ValueError(
+            f"prepare_bvt33_external_experts requires finite routed_scaling_factor, got {rsf}"
+        )
+    if backend is None:
+        from .trellismx_p8_runtime import in_tree_p8_backend
+
+        backend = in_tree_p8_backend()
+
+    num_atoms = int(getattr(runtime, "num_atoms", 1))
+    if num_atoms > 1:
+        from b12x.moe._shared.p8.bvt33.runtime import (
+            BVT33_MULTI_ATOM_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+    else:
+        from b12x.moe._shared.p8.bvt33.runtime import (
+            BVT33_PROGRAM_FACTORY as _bvt_program_factory,
+        )
+
+    experts = int(_attribute(runtime, "experts"))
+    hidden = int(_attribute(runtime, "hidden"))
+    local = int(getattr(runtime, "total_inter", _attribute(runtime, "intermediate")))
+    runtime_topk = int(_attribute(runtime, "topk"))
+    eff_topk = runtime_topk if top_k is None else int(top_k)
+    if eff_topk != runtime_topk:
+        raise ValueError(
+            f"top_k={eff_topk} does not match BVT33 runtime topk={runtime_topk}"
+        )
+
+    meta_in = dict(metadata) if metadata is not None else {}
+    from b12x.moe._shared.p8.rates import COMPANDER_SCALE_BY_ALPHABET
+
+    runtime_alphabet = str(getattr(runtime, "alphabet", "e4m3"))
+    if runtime_alphabet not in COMPANDER_SCALE_BY_ALPHABET:
+        raise ValueError(
+            f"Unsupported BVT33 runtime alphabet {runtime_alphabet!r}; expected one of "
+            f"{sorted(COMPANDER_SCALE_BY_ALPHABET)!r}"
+        )
+    tp_size = int(meta_in.get("tp_size", getattr(runtime, "world_size", 1)))
+    eff_global_inter = (
+        int(global_intermediate_size)
+        if global_intermediate_size is not None
+        else local * max(1, tp_size)
+    )
+    meta_compat = {
+        "schema": "trellismx-p8-coupled-per-expert-rank.v2",
+        "law": "procedural-npk",
+        "alphabet": runtime_alphabet,
+        "compander_scale": str(COMPANDER_SCALE_BY_ALPHABET[runtime_alphabet]),
+        "pair_mix_multiplier": "1664525",
+        "pair_mix_increment": "1013904223",
+        "experts_k2": str(experts),
+        "experts_p25": "0",
+        "experts_k3": "0",
+        "experts_k4": "0",
+        "scale": "ue8m0-k32",
+        "rate_set": "k2,p25,k3,k4",
+        "tp_size": str(tp_size),
+        "rank": str(meta_in.get("rank", getattr(runtime, "tp_rank", 0))),
+        "layer": str(meta_in.get("layer", getattr(runtime, "layer", 0))),
+        "num_experts": str(experts),
+        "hidden_size": str(hidden),
+        "local_intermediate_size": str(local),
+    }
+    meta = TrellisMxMetadata.from_sidecar(
+        meta_compat,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=eff_topk,
+        global_intermediate_size=eff_global_inter,
+    )
+    if (
+        str(getattr(runtime, "tile_layout", "")) == "hyb_n32k64"
+        and local % 128 != 0
+        and local % 64 == 0
+    ):
+        from .planning import (
+            ActivationMode,
+            ActivationSpec,
+            MoEGeometry,
+            WeightPacking,
+            WeightPlanConstraints,
+            plan_weights,
+        )
+
+        outer_plan = plan_weights(
+            source=replace(meta.source(), extent=None),
+            activation=ActivationSpec(
+                mode=ActivationMode.A8,
+                nonlinearity="silu",
+                io_dtype=torch.bfloat16,
+                swiglu_limit=_SWIGLU_LIMIT,
+            ),
+            geometry=MoEGeometry(
+                num_experts=meta.num_experts,
+                hidden_size=meta.hidden_size,
+                intermediate_size=meta.intermediate_size,
+            ),
+            constraints=WeightPlanConstraints(
+                required_packing=WeightPacking.TRELLIS_NATIVE,
+            ),
+        )
+    else:
+        outer_plan = plan_trellismx(meta)
+    impl_plan = outer_plan._impl
+    rt_activation = str(getattr(runtime, "activation", "silu"))
+    rt_swiglu_lim = float(getattr(runtime, "swiglu_limit", _SWIGLU_LIMIT))
+    if impl_plan.activation != rt_activation:
+        impl_plan = replace(
+            impl_plan,
+            specs=tuple(replace(s, activation=rt_activation) for s in impl_plan.specs),
+        )
+    if (
+        outer_plan.activation.nonlinearity != rt_activation
+        or outer_plan.activation.swiglu_limit != rt_swiglu_lim
+        or outer_plan._impl is not impl_plan
+    ):
+        if rt_activation == "clamped_relu2":
+            new_act = replace(
+                outer_plan.activation,
+                nonlinearity=rt_activation,
+                swiglu_limit=None,
+                swiglu_alpha=None,
+                swiglu_beta=None,
+                relu2_clamp_scale=rt_swiglu_lim,
+            )
+        else:
+            new_act = replace(
+                outer_plan.activation,
+                nonlinearity=rt_activation,
+                swiglu_limit=rt_swiglu_lim,
+            )
+        outer_plan = replace(
+            outer_plan,
+            activation=new_act,
+            _impl=impl_plan,
+        )
+
+    dev = torch.device(runtime.device)
+    unit = torch.ones((experts,), dtype=torch.float32, device=dev)
+    gate_suh = runtime.gate_up_suh
+    down_svh = runtime.down_svh
+    plan_bits = int(impl_plan.trellis_bits)
+    boundary = (
+        TrellisMxBoundaryOps(
+            hidden_size=hidden,
+            intermediate_size=local,
+            bits=plan_bits,
+            gate_up_suh=gate_suh,
+            down_svh=down_svh,
+        )
+        if hidden % 512 == 0 and local % 128 == 0
+        else None
+    )
+    contract = TrellisMxP8Contract(
+        device=dev,
+        num_experts=experts,
+        hidden_size=hidden,
+        intermediate_size=local,
+        top_k=eff_topk,
+        bits=plan_bits,
+        rate_set=tuple(runtime.rate_set),
+        io_dtype=torch.bfloat16,
+        activation=rt_activation,
+        swiglu_limit=rt_swiglu_lim,
+        swiglu_clamp_after_silu=False,
+        codebook=str(getattr(runtime, "codebook", "bvt33-pair8k-e4m3")),
+        alphabet=meta.alphabet,
+        scale_format="fp16-row",
+        codec_contract=str(getattr(runtime, "codec_contract", "")),
+        lut_entries=int(getattr(runtime, "lut_entries", 0)),
+        num_luts=int(getattr(runtime, "num_luts", 0)),
+        sign_xor_mode=str(getattr(runtime, "sign_xor_mode", "")),
+        lut_sha256=str(
+            getattr(
+                runtime,
+                "codebook_lut_sha256",
+                getattr(runtime, "pair8k_lut_sha256", ""),
+            )
+        ),
+        apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
+        apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
+        w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
+    )
+    pinned_handles: list[tuple[str, object]] = [
+        ("w1_expert_rates", runtime.w1_expert_rates),
+        ("w2_expert_rates", runtime.w2_expert_rates),
+        ("pair8k_lut_u8", runtime.pair8k_lut_u8),
+    ]
+    if num_atoms > 1:
+        pinned_handles.extend(
+            [
+                ("w1_offsets_atoms", runtime.w1_offsets_atoms),
+                ("w2_offsets_atoms", runtime.w2_offsets_atoms),
+                ("w1_scales_atoms", runtime.w1_scales_atoms),
+                ("w2_scales_atoms", runtime.w2_scales_atoms),
+            ]
+        )
+    else:
+        pinned_handles.extend(
+            [
+                ("w1_expert_offsets", runtime.w1_expert_offsets),
+                ("w2_expert_offsets", runtime.w2_expert_offsets),
+                ("w1_row_scales", runtime.w1_row_scales),
+                ("w2_row_scales", runtime.w2_row_scales),
+            ]
+        )
+    pinned_settings: tuple[tuple[str, object], ...] = (
+        ("external_stream_pool", is_ext),
+        ("num_atoms", num_atoms),
+        ("tile_layout", str(getattr(runtime, "tile_layout", ""))),
+        ("sign_xor_mode", str(getattr(runtime, "sign_xor_mode", ""))),
+    )
+    attachment = TrellisMxP8Attachment(
+        runtime=runtime,
+        backend=backend,
+        contract=contract,
+        options=TrellisMxP8Options(()),
+        _tensors=(),
+        _fields=(),
+        _handles=tuple(pinned_handles),
+        _settings=pinned_settings,
+        resident_nbytes=int(runtime.resident_nbytes),
+        token=uuid.uuid4().hex,
+        programs=(_bvt_program_factory, runtime.program_spec),
+    )
+    w13_view = runtime.w1_codes.view(torch.int16)
+    w2_view = runtime.w2_codes.view(torch.int16)
+    w1_s = runtime.w1_row_scales
+    w2_s = runtime.w2_row_scales
+    value = _PreparedW4A8TrellisWeights(
+        w13=w13_view,
+        w2=w2_view,
+        w13_scale=w1_s,
+        w2_scale=w2_s,
+        w13_sfb=w1_s,
+        w2_sfb=w2_s,
         intermediate_rotations=gate_suh,
         gate_suh=gate_suh,
         up_suh=gate_suh,
