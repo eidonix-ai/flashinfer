@@ -49,6 +49,7 @@ class DecodeLayerQuery:
     p8_input_mode: str = "1plane"
     rp2_stride: int = 0
     fp16_route_output: bool = False
+    direct_bf16_output: bool = False
     rms_eps: float = 1e-20
     hc_eps: float = 1e-6
     norm_eps: float = 1e-6
