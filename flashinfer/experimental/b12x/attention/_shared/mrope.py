@@ -1102,7 +1102,13 @@ def apply_interleaved_mrope_op(
     mrope_section_2: int,
     mrope_interleaved: bool,
     plan_handle: int = 0,
+    q_out_col_offset: int = 0,
 ) -> None:
+    target_q = (
+        q_out[:, :, q_out_col_offset : q_out_col_offset + q_rot.shape[-1]]
+        if q_out_col_offset != 0
+        else q_out
+    )
     if plan_handle != 0:
         prepared = require_prepared(
             plan_from_handle(plan_handle), _CONTRACT.component_id, q_rot.device
@@ -1130,7 +1136,7 @@ def apply_interleaved_mrope_op(
             k_rot,
             position_ids,
             inv_freq,
-            q_out=q_out,
+            q_out=target_q,
             k_out=k_out,
         )
         return
@@ -1139,7 +1145,7 @@ def apply_interleaved_mrope_op(
         k_rot,
         position_ids,
         inv_freq,
-        q_out,
+        target_q,
         k_out,
         (int(mrope_section_0), int(mrope_section_1), int(mrope_section_2)),
         bool(mrope_interleaved),
@@ -1159,6 +1165,7 @@ def _apply_interleaved_mrope_fake(
     mrope_section_2: int,
     mrope_interleaved: bool,
     plan_handle: int = 0,
+    q_out_col_offset: int = 0,
 ) -> None:
     pass
 
@@ -1174,6 +1181,7 @@ def apply_interleaved_mrope_qk(
     q_out: torch.Tensor | None = None,
     k_out: torch.Tensor | None = None,
     plan: Plan | None = None,
+    q_out_col_offset: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply 1D or 3D interleaved MRoPE to query and optional key rotary slices.
 
@@ -1210,6 +1218,7 @@ def apply_interleaved_mrope_qk(
         s2,
         bool(mrope_interleaved),
         handle,
+        int(q_out_col_offset),
     )
     return dst_q, dst_k
 
@@ -1223,6 +1232,7 @@ def run_mrope(
     *,
     q_out: torch.Tensor | None = None,
     k_out: torch.Tensor | None = None,
+    q_out_col_offset: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Execute a prepared MRoPE ``Plan`` through its custom op boundary."""
     query: MRoPEQuery = plan.query
@@ -1238,6 +1248,7 @@ def run_mrope(
         q_out=q_out,
         k_out=k_out,
         plan=plan,
+        q_out_col_offset=q_out_col_offset,
     )
 
 
