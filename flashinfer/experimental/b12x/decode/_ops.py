@@ -20,7 +20,7 @@ from ._tile_ar import (
     validate_tile_ar_bank_policy,
     validate_tile_ar_ipc_params,
 )
-from ._bvt33_layer import init_bvt33_decode_scratch
+from ._bvt_layer import init_bvt_decode_scratch, init_bvt33_decode_scratch
 from ._trellismx_layer import init_trellismx_decode_scratch
 from ._w4a8_layer import configure_l2_persistence, init_w4a8_decode_scratch
 
@@ -795,11 +795,15 @@ def run_trellismx_decode_layer(
             commit_decode_channel_eager_slots(channel, capturing=is_capturing, count=1)
 
 
+run_bvt_decode_layer = run_bvt33_decode_layer
+
 __all__ = [
     "configure_l2_persistence",
+    "init_bvt_decode_scratch",
     "init_bvt33_decode_scratch",
     "init_trellismx_decode_scratch",
     "init_w4a8_decode_scratch",
+    "run_bvt_decode_layer",
     "run_bvt33_decode_layer",
     "run_trellismx_decode_layer",
     "run_w4a8_decode_layer",

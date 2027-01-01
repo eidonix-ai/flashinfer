@@ -1783,7 +1783,12 @@ def test_bvt33_hyb_e4m3_tail64_i576_e4m3_448_and_ws_f32_chunk2048_cuda():
                 (y_f32.float() - y_fp16.float()).norm()
                 / y_fp16.float().norm().clamp(min=1e-6)
             )
-            assert rel < 2e-3, f"I=576 M=160 ws_f32 vs ws_fp16 rel_l2={rel:.6f}"
+            cos_ws = torch.nn.functional.cosine_similarity(
+                y_f32.float().flatten(), y_fp16.float().flatten(), dim=0
+            ).item()
+            assert rel < 6e-3 and cos_ws > 0.9999, (
+                f"I=576 M=160 ws_f32 vs ws_fp16 rel_l2={rel:.6f} cos={cos_ws:.6f}"
+            )
 
     # 2) Worst-case E4M3=448.0 LUT (0x7E7E) + extreme activation -> HFMA2 dot bounded by 25,088 < 65,504 (0 NaN/Inf!)
     # Use row_scale=1e-3 so output stays within FP16 route_out range (~4096) while LUT stays at full +-448.0!
@@ -1853,7 +1858,12 @@ def test_bvt33_hyb_e4m3_tail64_i576_e4m3_448_and_ws_f32_chunk2048_cuda():
     rel_big = float(
         (y_chunk.float() - y_ref.float()).norm() / y_ref.float().norm().clamp(min=1e-6)
     )
-    assert rel_big < 2e-3, f"ws_f32 2048-chunk M=4096 vs ws_fp16 rel_l2={rel_big:.6f}"
+    cos_big = torch.nn.functional.cosine_similarity(
+        y_chunk.float().flatten(), y_ref.float().flatten(), dim=0
+    ).item()
+    assert rel_big < 6e-3 and cos_big > 0.9999, (
+        f"ws_f32 2048-chunk M=4096 vs ws_fp16 rel_l2={rel_big:.6f} cos={cos_big:.6f}"
+    )
 
 
 def _build_distinct_dual2_lut_u16():

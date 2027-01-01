@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import torch
 
-from ._bvt33_layer import (
+from ._bvt_layer import (
+    BvtDecodeFfnKernel,
+    BvtDecodeLayerKernel,
+    BvtDecodeScratchLayout,
     Bvt33DecodeFfnKernel,
     Bvt33DecodeLayerKernel,
     Bvt33DecodeScratchLayout,
     _compile_bvt33_decode_cubin,
+    bvt_decode_split_k_params,
+    compile_bvt_decode_layer,
     compile_bvt33_decode_layer,
+    compute_bvt_decode_scratch_layout,
     compute_bvt33_decode_scratch_layout,
 )
 from ._mhc_norm import (
@@ -83,9 +89,11 @@ from ._mistral5_moe import (
 from ._ops import (
     _cached_tile_ar_geometry,
     configure_l2_persistence,
+    init_bvt_decode_scratch,
     init_bvt33_decode_scratch,
     init_trellismx_decode_scratch,
     init_w4a8_decode_scratch,
+    run_bvt_decode_layer,
     run_bvt33_decode_layer,
     run_trellismx_decode_layer,
     run_w4a8_decode_layer,
@@ -141,6 +149,7 @@ from ._w4a8_layer import (
 
 SUPPORTS_PERSISTENT_W4A8_DECODE = True
 SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE = True
+SUPPORTS_PERSISTENT_BVT_DECODE = True
 SUPPORTS_PERSISTENT_BVT33_DECODE = True
 SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE = True
 SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE = True
@@ -231,6 +240,9 @@ def clear_caches() -> None:
 
 
 __all__ = [
+    "BvtDecodeFfnKernel",
+    "BvtDecodeLayerKernel",
+    "BvtDecodeScratchLayout",
     "Bvt33DecodeFfnKernel",
     "Bvt33DecodeLayerKernel",
     "Bvt33DecodeScratchLayout",
@@ -269,6 +281,7 @@ __all__ = [
     "Mistral5SparsePrefillScratchLayout",
     "Mistral5SparseRoutedScratchLayout",
     "PreparedDecodeState",
+    "SUPPORTS_PERSISTENT_BVT_DECODE",
     "SUPPORTS_PERSISTENT_BVT33_DECODE",
     "SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE",
     "SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE",
@@ -290,8 +303,10 @@ __all__ = [
     "W4A8DecodeFfnKernel",
     "W4A8DecodeLayerKernel",
     "W4A8DecodeScratchLayout",
+    "bvt_decode_split_k_params",
     "clear_caches",
     "commit_decode_channel_eager_slots",
+    "compile_bvt_decode_layer",
     "compile_bvt33_decode_layer",
     "compile_mistral5_finish_combine_decode",
     "compile_mistral5_gdp_wo_ar_decode",
@@ -303,6 +318,7 @@ __all__ = [
     "compile_trellismx_decode_post_ffn",
     "compile_trellismx_decode_pre_ffn",
     "compile_w4a8_decode_layer",
+    "compute_bvt_decode_scratch_layout",
     "compute_bvt33_decode_scratch_layout",
     "compute_mistral5_finish_scratch_layout",
     "compute_mistral5_gdp_wo_ar_scratch_layout",
@@ -315,6 +331,7 @@ __all__ = [
     "configure_l2_persistence",
     "decode_channel_sentinel_params",
     "encode_slot_mode",
+    "init_bvt_decode_scratch",
     "init_bvt33_decode_scratch",
     "init_mistral5_finish_scratch",
     "init_mistral5_gdp_wo_ar_scratch",
@@ -330,6 +347,7 @@ __all__ = [
     "plan_decode_layer",
     "query_persistent_blocks_per_sm",
     "resolve_tile_ar_transport",
+    "run_bvt_decode_layer",
     "run_bvt33_decode_layer",
     "run_trellismx_decode_layer",
     "run_w4a8_decode_layer",

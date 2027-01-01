@@ -125,15 +125,23 @@ from ._impl import (
 )
 from .weights import PreparedExperts
 
-from b12x.moe._shared.p8.bvt33.tuning import (
+from b12x.moe._shared.p8.bvt.tuning import (
+    BVT_BACKEND,
+    BVT_TUNING,
     BVT33_BACKEND,
     BVT33_TUNING,
+    BvtLaunchConfig,
+    BvtQuery,
     Bvt33LaunchConfig,
     Bvt33Query,
     bvt33_launch_spec,
 )
 
 __all__ = [
+    "BVT_BACKEND",
+    "BVT_TUNING",
+    "BvtLaunchConfig",
+    "BvtQuery",
     "BVT33_BACKEND",
     "BVT33_TUNING",
     "Bvt33LaunchConfig",
@@ -2042,8 +2050,8 @@ def prepare_trellismx_bvt32_experts(
     from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
 
     if bool(getattr(runtime, "is_bvt33_pair8k", False)):
-        from b12x.moe._shared.p8.bvt33.runtime import (
-            BVT33_PROGRAM_FACTORY as _bvt_program_factory,
+        from b12x.moe._shared.p8.bvt.runtime import (
+            BVT_PROGRAM_FACTORY as _bvt_program_factory,
         )
     else:
         from b12x.moe._shared.p8.bvt32.runtime import (
@@ -2956,9 +2964,9 @@ def _scratch_specs(
     """The caller-owned arena one capacity's calls need, from the runtime's layout."""
 
     if getattr(spec, "is_bvt33_pair8k", False):
-        from b12x.moe._shared.p8.bvt33.runtime import bvt33_capacity_scratch_nbytes
+        from b12x.moe._shared.p8.bvt.runtime import bvt_capacity_scratch_nbytes
 
-        nbytes = bvt33_capacity_scratch_nbytes(
+        nbytes = bvt_capacity_scratch_nbytes(
             bvt33_launch_spec(spec, config), int(tokens)
         )
     elif getattr(spec, "is_bvt32", False):

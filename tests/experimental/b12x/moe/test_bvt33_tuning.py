@@ -847,9 +847,17 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
         elif expected_arm == "m16_4w":
             assert calls["m16_w1_4w"] > 0 and calls["m16_w1_8w"] == 0
         elif expected_arm == "ws_fp16":
-            assert calls["ws_fc2"] > 0 and calls["zero_f32"] == 0
+            assert (
+                calls["ws_fc2"] > 0
+                and calls["zero_f32"] == 0
+                and calls["zero_bf16"] == 0
+            )
         elif expected_arm == "ws_f32":
-            assert calls["ws_fc2"] > 0 and calls["zero_f32"] > 0
+            assert (
+                calls["ws_fc2"] > 0
+                and calls["zero_bf16"] > 0
+                and calls["zero_f32"] == 0
+            )
         elif expected_arm == "auto":
             # Mixed-chunk deterministic execution (1024 m16_4w + 4 dec_n8).
             assert calls["m16_w1_4w"] == 1 and calls["dec_w1_n8"] == 1

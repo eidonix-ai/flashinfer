@@ -10,7 +10,7 @@ from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import CompileJob, load_programs
 from b12x.preparation.types import MemoryRequirements, Plan
 
-from ._bvt33_layer import (
+from ._bvt_layer import (
     Bvt33DecodeScratchLayout,
     bvt33_decode_split_k_params,
     compile_bvt33_decode_layer,
@@ -393,7 +393,7 @@ def plan_decode_layer(
             bvt_kw["rank"] = 0
             return (
                 CompileJob.create(
-                    "b12x.decode._bvt33_layer:compile_bvt33_decode_layer",
+                    "b12x.decode._bvt_layer:compile_bvt_decode_layer",
                     CompileJob.DEVICE_ORDINAL,
                     **bvt_kw,
                 ),
