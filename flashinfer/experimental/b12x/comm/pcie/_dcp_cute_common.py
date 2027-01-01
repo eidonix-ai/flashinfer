@@ -16,6 +16,8 @@ from cutlass import Int32, Int64, Uint32
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
+from ._cute_intrinsics import nanosleep_u32 as _nanosleep
+
 
 _FLAG_STRIDE = 32
 _MAX_RANKS = 16
@@ -204,6 +206,7 @@ def block_pair_barrier(
             _store_release_sys_u32(peer_signal + peer_index, value)
             observed = _load_acquire_sys_u32(self_signal + mine_index)
             while observed != value:
+                _nanosleep(Uint32(1000))
                 observed = _load_acquire_sys_u32(self_signal + mine_index)
 
     cute.arch.sync_threads()
