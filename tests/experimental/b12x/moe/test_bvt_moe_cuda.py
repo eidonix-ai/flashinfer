@@ -736,15 +736,22 @@ def test_bvt_general_codebook_contracts_cpu():
     assert c2["activation"] == "gated_relu2" and c2["swiglu_limit"] == 16.0
     assert c1["lut_sha256"] != c2["lut_sha256"]
 
-    # Shared b12x activation contract: gated_relu2 is gated (2*I), relu2 stays ungated (1*I) & rejected by Bvt.
+    # BVT-scoped activation contract: gated_relu2 is rejected by shared non-BVT MoE validators,
+    # while relu2 stays ungated (1*I) & rejected by Bvt.
     from b12x.moe._shared.kernels.activations import (
-        GATED_RELU2,
+        GATED_MOE_ACTIVATIONS,
+        SUPPORTED_MOE_ACTIVATIONS,
         is_gated_moe_activation,
-        moe_activation_w1_rows,
+        normalize_moe_activation,
     )
+    from b12x.moe._shared.p8.bvt.lut import GATED_RELU2
 
-    assert is_gated_moe_activation(GATED_RELU2) is True
-    assert moe_activation_w1_rows(GATED_RELU2, 128) == 256
+    assert GATED_RELU2 not in SUPPORTED_MOE_ACTIVATIONS
+    assert GATED_RELU2 not in GATED_MOE_ACTIVATIONS
+    with pytest.raises(ValueError, match="unsupported activation"):
+        normalize_moe_activation(GATED_RELU2)
+    with pytest.raises(ValueError, match="unsupported activation"):
+        is_gated_moe_activation(GATED_RELU2)
     assert is_gated_moe_activation("relu2") is False
     with pytest.raises(ValueError, match="gated_relu2"):
         _make_synthetic_bvt_runtime(

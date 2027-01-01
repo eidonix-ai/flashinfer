@@ -10038,9 +10038,10 @@ class BvtDecodeLayerKernel:
                 max_abs = fmax_f32(
                     max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2)
                 )
-                max_abs = fmax_f32(max_abs, Float32(1e-4))
-                _, sc_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
-                if max_abs == Float32(0.0):
+                is_zero_blk = max_abs == Float32(0.0)
+                eff_max = fmax_f32(max_abs, Float32(1e-4))
+                _, sc_byte = pow2_ceil_ue8m0(eff_max * Float32(1.0 / FLOAT8_E4M3_MAX))
+                if is_zero_blk:
                     sc_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(sc_byte)
                 word_base = Int64(r_q) * Int64(self.hidden_size // 4) + Int64(

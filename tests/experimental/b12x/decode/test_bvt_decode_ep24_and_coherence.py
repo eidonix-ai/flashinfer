@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Regression tests for BVT decode megakernel ep24 wraparound, 31-bit epoch rollover, and scratch coherence."""
+"""Regression tests for BVT persistent decode ep24 wraparound, 31-bit epoch rollover, and scratch coherence."""
 
 from __future__ import annotations
 
@@ -134,10 +134,22 @@ def test_bvt_ep24_rollover_and_min_amax_invariants() -> None:
     assert src.count("Float32(1e-4)") >= 1, (
         "FFN-only unrotated MXFP8 quantizer in _bvt_layer.py must floor amax >= 1e-4"
     )
+    assert "is_zero_blk = max_abs == Float32(0.0)" in src, (
+        "FFN-only quantizer in _bvt_layer.py must capture zero-block check before 1e-4 floor"
+    )
+    assert src.index("is_zero_blk = max_abs == Float32(0.0)") < src.index(
+        "fmax_f32(max_abs, Float32(1e-4))"
+    )
 
     mhc_src = _read_decode_source("_mhc_norm.py")
     assert "Float32(1e-4)" in mhc_src, (
         "rmsnorm_bvt_mxfp8_tile_warp unrotated MXFP8 quantizer must floor amax >= 1e-4"
+    )
+    assert "is_zero_blk = max_abs == Float32(0.0)" in mhc_src, (
+        "rmsnorm_bvt_mxfp8_tile_warp must capture zero-block check before 1e-4 floor"
+    )
+    assert mhc_src.index("is_zero_blk = max_abs == Float32(0.0)") < mhc_src.index(
+        "fmax_f32(max_abs, Float32(1e-4))"
     )
 
 

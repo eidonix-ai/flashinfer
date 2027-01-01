@@ -1202,3 +1202,111 @@ def test_bvt_tuning_imports_without_cutlass() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_bvt_sm121_hyb_n32k64_caps_regime0_max_r_at_24_in_lockstep(
+    monkeypatch,
+) -> None:
+    """SM121 hyb_n32k64 caps effective regime0_max_r <= 24 across tuning and runtime arm='auto'."""
+    import contextlib
+    import b12x.moe._shared.p8.bvt.runtime as bvt_rt
+    from b12x.moe._shared.p8.bvt.runtime import BvtCompiledPrograms
+
+    for dev in (_SM121_40, _SM121_48):
+        # B=1 (R=6) and B=4 (R=24) stay on dec_n16.
+        for tokens in (1, 4):
+            q = _query(
+                tokens,
+                top_k=6,
+                tile_layout="hyb_n32k64",
+                sign_xor_mode="hash_msb_d2",
+            )
+            assert BVT_TUNING.default_config(q, dev).arm == "dec_n16"
+            assert (
+                _bvt_equivalence_key(q, dev, BvtLaunchConfig(arm="auto"))["arm"]
+                == "dec_n16"
+            )
+        # B=8 (R=48) switches to m16_8w on SM121 (eliminating the B=8 cliff).
+        q8 = _query(
+            8,
+            top_k=6,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="hash_msb_d2",
+        )
+        assert BVT_TUNING.default_config(q8, dev).arm == "m16_8w"
+        assert (
+            _bvt_equivalence_key(q8, dev, BvtLaunchConfig(arm="auto"))["arm"]
+            == "m16_8w"
+        )
+
+    # SM120 keeps regime0_max_r=48 (B=8 stays dec_n16), and unknown device stays conservative "auto".
+    q8_hyb = _query(
+        8,
+        top_k=6,
+        tile_layout="hyb_n32k64",
+        sign_xor_mode="hash_msb_d2",
+    )
+    assert BVT_TUNING.default_config(q8_hyb, _SM120_188).arm == "dec_n16"
+    assert (
+        _bvt_equivalence_key(q8_hyb, _SM120_188, BvtLaunchConfig(arm="auto"))["arm"]
+        == "dec_n16"
+    )
+    assert (
+        _bvt_equivalence_key(q8_hyb, None, BvtLaunchConfig(arm="auto"))["arm"] == "auto"
+    )
+
+    # Runtime _run_chunk(arm="auto") must match BVT_TUNING in lockstep for B=4 vs B=8 on SM121 vs SM120.
+    monkeypatch.setattr(bvt_rt, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(bvt_rt, "_ptr", lambda t: t.data_ptr())
+    monkeypatch.setattr(bvt_rt, "Int32", int)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
+    cpu = torch.device("cpu")
+
+    for dev, tokens, expected_arm in (
+        (_SM121_48, 4, "dec_n16"),
+        (_SM121_48, 8, "m16_8w"),
+        (_SM120_188, 8, "dec_n16"),
+    ):
+        monkeypatch.setattr(
+            bvt_rt, "get_visible_sm_count", lambda _dev, _s=dev.sm_count: _s
+        )
+        rt = _make_synthetic_bvt_runtime(
+            cpu,
+            E=32,
+            H=1024,
+            I=512,
+            K=6,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="hash_msb_d2",
+        )
+        rt._device_cc = dev.compute_capability
+        calls: dict[str, int] = {}
+
+        def make_counter(name: str):
+            calls[name] = 0
+
+            def _fn(*_a, **_kw):
+                calls[name] += 1
+
+            return _fn
+
+        progs = BvtCompiledPrograms(
+            **{
+                fname: make_counter(fname)
+                for fname in BvtCompiledPrograms.__dataclass_fields__
+            }
+        )
+        rt.install_compiled_programs(
+            progs, tokens=tokens, config=BvtLaunchConfig(arm="auto")
+        )
+        x = torch.zeros((tokens, 1024), dtype=torch.bfloat16)
+        ids = torch.zeros((tokens, 6), dtype=torch.int32)
+        wts = torch.full((tokens, 6), 1.0 / 6.0, dtype=torch.float32)
+        out = torch.empty((tokens, 1024), dtype=torch.bfloat16)
+        nb = rt.scratch_specs(cpu, tokens, config=BvtLaunchConfig(arm="auto"))[0].nbytes
+        scratch = torch.empty((nb,), dtype=torch.uint8)
+        rt(x, wts, ids, out, scratch=scratch, config=BvtLaunchConfig(arm="auto"))
+        if expected_arm == "dec_n16":
+            assert calls["dec_w1_n16"] > 0 and calls["m16_w1_8w"] == 0
+        else:
+            assert calls["m16_w1_8w"] > 0 and calls["dec_w1_n16"] == 0

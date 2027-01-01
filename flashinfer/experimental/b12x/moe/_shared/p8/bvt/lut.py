@@ -12,12 +12,13 @@ from typing import Iterable
 import numpy as np
 import torch
 
-from b12x.moe._shared.kernels.activations import GATED_RELU2
-
 _BVT3_KMIX = 0xCB622CEC
 _BVT3_KADD = 0x85EBCA6B
 
 CODEC_CONTRACT_PAIR_E4M3_V1 = "bvt_pair_e4m3_v1"
+# BVT-scoped gated ReLU^2 activation (kept out of shared MoE activation sets
+# so non-BVT MoE kernels fail closed instead of falling through to SiLU).
+GATED_RELU2 = "gated_relu2"
 MIN_LUT_ENTRIES = 16
 MAX_LUT_ENTRIES = 16384
 MAX_LUT_BYTES = MAX_LUT_ENTRIES * 2  # 32 KiB

@@ -1103,3 +1103,143 @@ def test_bvt_decode_layer_run_validates_tensors_and_live_bpsm_capture(
     assert len(query_calls) == 1
     assert query_calls[0]["allow_load"] is False
     assert query_calls[0]["stream"] == 0x1234
+
+
+def test_gated_relu2_is_bvt_scoped_and_non_bvt_moe_fails_closed() -> None:
+    """Non-BVT MoE paths must reject 'gated_relu2' fail-closed instead of silently running SiLU."""
+    from b12x.moe import fused_moe
+    from b12x.moe._shared.kernels.activations import (
+        GATED_MOE_ACTIVATIONS,
+        SUPPORTED_MOE_ACTIVATIONS,
+        is_gated_moe_activation,
+        moe_activation_w1_rows,
+        normalize_moe_activation,
+    )
+    from b12x.moe._shared.kernels.w4a16.host import (
+        validate_activation as w4a16_validate_activation,
+    )
+    from b12x.moe._shared.p8.bvt.lut import GATED_RELU2, SUPPORTED_ACTIVATIONS
+    from b12x.moe.fused_moe._impl import plan_b12x_fp4_moe_weights
+    from b12x.moe.fused_moe.trellismx_p8 import (
+        prepare_trellismx_bvt32_experts,
+        trellismx_p8_attachment,
+    )
+
+    assert GATED_RELU2 == "gated_relu2"
+    assert GATED_RELU2 in SUPPORTED_ACTIVATIONS
+    assert GATED_RELU2 not in SUPPORTED_MOE_ACTIVATIONS
+    assert GATED_RELU2 not in GATED_MOE_ACTIVATIONS
+
+    with pytest.raises(ValueError, match="unsupported activation"):
+        normalize_moe_activation(GATED_RELU2)
+    with pytest.raises(ValueError, match="unsupported activation"):
+        is_gated_moe_activation(GATED_RELU2)
+    with pytest.raises(ValueError, match="unsupported activation"):
+        moe_activation_w1_rows(GATED_RELU2, 128)
+    with pytest.raises(ValueError, match="unsupported activation"):
+        w4a16_validate_activation(GATED_RELU2)
+
+    for quant_mode, source_format in (
+        ("nvfp4", "modelopt_nvfp4"),
+        ("w4a8_nvfp4", "modelopt_nvfp4"),
+        ("w4a16", "fp4_e8m0_k32"),
+        ("w4a8_mx", "fp4_e8m0_k32"),
+    ):
+        with pytest.raises(ValueError, match="unsupported activation"):
+            plan_b12x_fp4_moe_weights(
+                quant_modes=(quant_mode,),
+                source_format=source_format,
+                activation=GATED_RELU2,
+                params_dtype=torch.bfloat16,
+                num_experts=8,
+                hidden_size=512,
+                intermediate_size=256,
+            )
+
+    # BVT path accepts gated_relu2 cleanly on CPU.
+    rt, meta = _make_cpu_bvt_runtime(
+        experts=8,
+        hidden=512,
+        inter=256,
+        topk=2,
+        activation=GATED_RELU2,
+        swiglu_limit=16.0,
+    )
+    bundle = prepare_trellismx_bvt32_experts(rt, meta, top_k=2)
+    att = trellismx_p8_attachment(bundle)
+    assert att is not None
+    assert att.contract.activation == GATED_RELU2
+    assert att.contract.swiglu_limit == 16.0
+    plan = fused_moe.plan_execution(
+        experts=bundle,
+        capacity=fused_moe.ExecutionCapacity(
+            max_tokens=4, top_k=2, route_num_experts=0, warmup_token_counts=()
+        ),
+    )
+    assert plan is not None
+
+
+def test_decode_layer_query_validates_bvt_fields_and_p8_input_mode() -> None:
+    """TUNING.validate_query must fail closed on invalid BVT fields and non-trellismx p8_input_mode."""
+    from b12x.decode._tuning import DecodeLayerQuery, TUNING
+
+    # Valid baseline queries pass.
+    for backend in ("bvt", "bvt_ffn"):
+        TUNING.validate_query(
+            DecodeLayerQuery(
+                backend=backend,
+                hidden_size=5120,
+                inter_local=1152,
+                experts=384,
+                top_k=6,
+                world_size=2,
+                rank=0,
+                max_tokens=16,
+            )
+        )
+
+    # Invalid BVT-specific fields fail at plan time.
+    for match, overrides in (
+        ("tile_layout", {"tile_layout": "n16k128"}),
+        ("sign_xor_mode", {"sign_xor_mode": "pair_msb"}),
+        ("lut_entries", {"lut_entries": 2048}),
+        ("rate_k_step", {"rate_k_step": (3, 4, 5, 6, 7, 9)}),
+        ("rate_s_bits", {"rate_s_bits": (11, 11, 11, 10, 9)}),
+        ("rate_s_bits", {"rate_s_bits": (0, 11, 11, 10, 9, 8)}),
+        ("max L=18", {"rate_s_bits": (11, 11, 11, 10, 9, 11)}),
+    ):
+        for backend in ("bvt", "bvt_ffn"):
+            with pytest.raises(ValueError, match=match):
+                TUNING.validate_query(
+                    DecodeLayerQuery(
+                        backend=backend,
+                        hidden_size=5120,
+                        inter_local=1152,
+                        experts=384,
+                        top_k=6,
+                        world_size=2,
+                        rank=0,
+                        max_tokens=16,
+                        **overrides,
+                    )
+                )
+
+    # Non-trellismx_p8 backends must reject p8_input_mode != "1plane".
+    for backend in ("bvt", "bvt_ffn", "w4a8", "w4a8_ffn"):
+        for mode in ("bvt32_h128", "rp2"):
+            with pytest.raises(ValueError, match="p8_input_mode"):
+                TUNING.validate_query(
+                    DecodeLayerQuery(
+                        backend=backend,
+                        hidden_size=5120,
+                        inter_local=1152,
+                        experts=384,
+                        top_k=6,
+                        world_size=2,
+                        rank=0,
+                        max_tokens=16,
+                        p8_input_mode=mode,
+                        rp2_stride=16,
+                        fp16_route_output=True,
+                    )
+                )
