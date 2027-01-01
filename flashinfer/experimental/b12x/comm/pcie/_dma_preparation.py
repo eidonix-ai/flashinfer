@@ -215,6 +215,29 @@ class _DmaExecutionState:
         self._sync_launchers()
         return self.runtime._run_prepared(inp, out=out, state=self)
 
+    def run_fused_add_rms_norm(
+        self,
+        inp,
+        residual,
+        weight,
+        *,
+        eps: float,
+        res_out,
+        norm_out,
+        round_before_weight: bool = True,
+    ):
+        self._sync_launchers()
+        return self.runtime._run_prepared_fused_add_rms_norm(
+            inp,
+            residual,
+            weight,
+            eps=eps,
+            res_out=res_out,
+            norm_out=norm_out,
+            round_before_weight=round_before_weight,
+            state=self,
+        )
+
     def run_all_gather(
         self,
         inp,
