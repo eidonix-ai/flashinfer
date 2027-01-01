@@ -1989,6 +1989,17 @@ class PCIeDmaAllReduce:
         pieces = self._pick_pieces(shard_elems, shard_bytes)
         if compressed_ag and (shard_elems // pieces) % FP8_QUANT_BLOCK != 0:
             pieces = 1
+        use_memop = getattr(self, "_use_memop_sync", False)
+        if (
+            compressed_ring
+            and use_memop
+            and self._pieces_override <= 0
+            and shard_bytes <= (16 << 20)
+        ):
+            # Single-piece compressed memop rings halve SM codec launches and
+            # CE sync ops for <= 16 MiB shards (e.g. 4K ping-pong microbatches),
+            # reducing SM preemption and 300 W TDP contention during overlap.
+            pieces = 1
         piece_elems = shard_elems // pieces
         piece_bytes = piece_elems * elem
         # Compressed slices are piece-contiguous: [payload][scales] per piece.
@@ -2027,7 +2038,6 @@ class PCIeDmaAllReduce:
         flag_stream = self._flag_stream
         copied = self._copied_events
         sent = self._sent_events
-        use_memop = getattr(self, "_use_memop_sync", False)
         const_one = self._const_one.data_ptr() if use_memop else 0
         if not use_memop:
             flag_stream.wait_event(self._input_ready)
@@ -2050,6 +2060,18 @@ class PCIeDmaAllReduce:
                 recv_chunk = (rank - (k - (world - 1))) % world
             compressed_reduce = compressed_ring and reduce_phase
             compressed_step = compressed_reduce or (compressed_ag and not reduce_phase)
+            if compressed_reduce and k == 0 and use_memop:
+                # Quantize all pieces up front so copy_stream pipelines k=0 pieces
+                # back-to-back without stalling behind p=0's receive/reduce.
+                for p in range(pieces):
+                    send_src = fp8_stage_piece(send_chunk, p)
+                    quantize(
+                        in_piece_ptr(send_chunk, p),
+                        send_src,
+                        send_src + piece_elems,
+                        piece_elems,
+                    )
+                    self._a2a_qdone[p].record(main)
             if compressed_step and k == world - 1:
                 # The AG-only mode quantizes the fully reduced owner chunk
                 # here.  The FP8 ring's fused final reduce hop already
@@ -2084,7 +2106,7 @@ class PCIeDmaAllReduce:
             for p in range(pieces):
                 if compressed_reduce:
                     send_src = fp8_stage_piece(send_chunk, p)
-                    if k == 0:
+                    if k == 0 and not use_memop:
                         quantize(
                             in_piece_ptr(send_chunk, p),
                             send_src,
@@ -2120,7 +2142,9 @@ class PCIeDmaAllReduce:
                             self._a2a_qdone[p] if k == 0 else add_done[p]
                         )
                     elif compressed_step and k == world - 1:
-                        copy_stream.wait_event(self._ag_ready)
+                        copy_stream.wait_event(
+                            add_done[p] if (compressed_ring and use_memop) else self._ag_ready
+                        )
                     elif k > 0:
                         copy_stream.wait_event(add_done[p])
                     kernels.dma_copy(send_dst, send_src, send_bytes)
@@ -2137,9 +2161,9 @@ class PCIeDmaAllReduce:
                             self._send_counter_ptr(s_idx),
                         )
                         sent[s_idx].record(flag_stream)
-                if not use_memop or compressed_step:
+                if not use_memop or (compressed_step and not compressed_ring):
                     main.wait_event(sent[s_idx])
-                elif not reduce_phase:
+                elif not reduce_phase and not compressed_ring:
                     # Wait only for the RS send of `recv_chunk` from (world - 1) steps ago
                     # so `out[recv_chunk]` is safe to overwrite (even if inp is out) without
                     # self-serializing `main` on the current step's outgoing CE copy.
@@ -2157,7 +2181,7 @@ class PCIeDmaAllReduce:
                             reduced,
                             reduced + piece_elems,
                             piece_elems,
-                            k == world - 2,
+                            False,
                         )
                     else:
                         kernels.dma_add(
