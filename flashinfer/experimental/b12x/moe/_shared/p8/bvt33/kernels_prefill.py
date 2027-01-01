@@ -77,8 +77,7 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b3_act_gated,
     b3_act_ungated,
     b3_act_up,
-    b33_mma_4x_e4m3_sfb125,
-    b33_mma_4x_e4m3_sfb127,
+    b33_mma_4x_e4m3_sfb_const,
     b33_red_add_v4_f32,
     b33_st_shared_v2_u32,
     bvt33_extract_ks_pair8k_const,
@@ -92,11 +91,33 @@ from b12x.moe._shared.p8.bvt33.ops import (
     bvt33_unpack_n32k64_qmma_ni,
     bvt33_unpack_qmma_pair8k,
     create_l2_evict_first_policy,
+    dual2_plane_params,
 )
 
 
 WS_FC1_BASE_SMEM_U32 = 8464
 WS_FC2_BASE_SMEM_U32 = 6544
+
+
+def _resolve_allow_dual2(
+    tile_layout: str,
+    sign_xor_mode: str,
+    lut_entries: int,
+    allow_dual2: bool | None,
+    allow_dual2_hi: bool | None,
+) -> tuple[bool, bool]:
+    if allow_dual2 is None:
+        d2 = (str(sign_xor_mode) == "hyb_octant_dual2") or (
+            str(tile_layout) in ("hyb_4x32", "hyb_n32k64")
+            and str(sign_xor_mode) == "pair_msb_swap"
+            and int(lut_entries) >= 4096
+        )
+    else:
+        d2 = bool(allow_dual2)
+    d2_hi = bool(d2) if allow_dual2_hi is None else bool(allow_dual2_hi)
+    if d2_hi:
+        d2 = True
+    return d2, d2_hi
 
 
 # =============================================================================
@@ -515,7 +536,7 @@ def _p8k_fc1_prod_loop_rate(
             else (n32_g >= Int32(0))
         )
         n_k64 = Int32((hidden + 63) // 64)
-        if cutlass.const_expr(str(sign_xor_mode) != "pair_msb_swap"):
+        if cutlass.const_expr(str(sign_xor_mode) != "pair_msb_swap" or (not gated)):
             row_g = (
                 w1_base_e
                 + Int64(
@@ -1120,74 +1141,251 @@ def _p8k_fc1_cons_k32_4m(
         )
         sfa = b3_ld_shared_u8(sfa_stg_base + Uint32(mr + sfa_off))
         o = mi * 16
-        res = (
-            b33_mma_4x_e4m3_sfb127(
-                acc[o + 0],
-                acc[o + 1],
-                acc[o + 2],
-                acc[o + 3],
-                acc[o + 4],
-                acc[o + 5],
-                acc[o + 6],
-                acc[o + 7],
-                acc[o + 8],
-                acc[o + 9],
-                acc[o + 10],
-                acc[o + 11],
-                acc[o + 12],
-                acc[o + 13],
-                acc[o + 14],
-                acc[o + 15],
-                a0,
-                a1,
-                a2,
-                a3,
-                b00,
-                b01,
-                b10,
-                b11,
-                b20,
-                b21,
-                b30,
-                b31,
-                sfa,
-            )
-            if cutlass.const_expr(int(sfb_scale) == 127)
-            else b33_mma_4x_e4m3_sfb125(
-                acc[o + 0],
-                acc[o + 1],
-                acc[o + 2],
-                acc[o + 3],
-                acc[o + 4],
-                acc[o + 5],
-                acc[o + 6],
-                acc[o + 7],
-                acc[o + 8],
-                acc[o + 9],
-                acc[o + 10],
-                acc[o + 11],
-                acc[o + 12],
-                acc[o + 13],
-                acc[o + 14],
-                acc[o + 15],
-                a0,
-                a1,
-                a2,
-                a3,
-                b00,
-                b01,
-                b10,
-                b11,
-                b20,
-                b21,
-                b30,
-                b31,
-                sfa,
-            )
+        res = b33_mma_4x_e4m3_sfb_const(
+            acc[o + 0],
+            acc[o + 1],
+            acc[o + 2],
+            acc[o + 3],
+            acc[o + 4],
+            acc[o + 5],
+            acc[o + 6],
+            acc[o + 7],
+            acc[o + 8],
+            acc[o + 9],
+            acc[o + 10],
+            acc[o + 11],
+            acc[o + 12],
+            acc[o + 13],
+            acc[o + 14],
+            acc[o + 15],
+            a0,
+            a1,
+            a2,
+            a3,
+            b00,
+            b01,
+            b10,
+            b11,
+            b20,
+            b21,
+            b30,
+            b31,
+            sfa,
+            sfb_scale,
         )
         for ii in cutlass.range_constexpr(16):
             acc[o + ii] = res[ii]
         b3_warp_sched_fence()
+
+
+@cute.jit
+def _p8k_fc1_prod_1plane_dual2(
+    w1_base_e: Int64,
+    n16_base: Int32,
+    pwarp: Int32,
+    ptid: Int32,
+    lane: Int32,
+    is_m64: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_b: Uint32,
+    s_tok: Uint32,
+    s_pair: Uint32,
+    s_lut_lo: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    l2_policy: Uint64,
+    hidden: int,
+    dual2_rate: int,
+    use_noalloc: bool,
+    lut_entries: int,
+    sign_xor_mode: str,
+    rate_s_bits_packed: int,
+    exact_n128: bool,
+    stage_a: bool,
+    n_n32_lim: Int32,
+    tile_layout: str,
+):
+    r_hi, r_lo, lo_off, _, _ = dual2_plane_params(dual2_rate, tile_layout)
+    sb_stride = (
+        HYB4X32_RATE_SB32_BYTES[dual2_rate]
+        if str(tile_layout) == "hyb_4x32"
+        else P8K_RATE_SB_BYTES[dual2_rate]
+    )
+    _p8k_fc1_prod_1plane_rate(
+        w1_base_e,
+        n16_base,
+        pwarp,
+        ptid,
+        lane,
+        is_m64,
+        s_a,
+        s_sfa,
+        s_b,
+        s_tok,
+        s_pair,
+        packed_a_i64,
+        scale_flat_i64,
+        l2_policy,
+        hidden,
+        r_hi,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        sb_stride,
+        rate_s_bits_packed=rate_s_bits_packed,
+        exact_n128=exact_n128,
+        stage_a=stage_a,
+        n_n32_lim=n_n32_lim,
+        tile_layout=tile_layout,
+    )
+    b3_bar_sync(5, 384)
+    if cutlass.const_expr(stage_a):
+        _p8k_fc1_stage_a_4p(
+            s_a,
+            s_sfa,
+            s_tok,
+            packed_a_i64,
+            scale_flat_i64,
+            ptid,
+            Int32(0),
+            Int32(0),
+            is_m64,
+            hidden,
+        )
+    _p8k_fc1_prod_1plane_rate(
+        w1_base_e + Int64(lo_off),
+        n16_base,
+        pwarp,
+        ptid,
+        lane,
+        is_m64,
+        s_a,
+        s_sfa,
+        s_b,
+        s_tok,
+        s_lut_lo,
+        packed_a_i64,
+        scale_flat_i64,
+        l2_policy,
+        hidden,
+        r_lo,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        sb_stride,
+        rate_s_bits_packed=rate_s_bits_packed,
+        exact_n128=exact_n128,
+        stage_a=stage_a,
+        n_n32_lim=n_n32_lim,
+        tile_layout=tile_layout,
+    )
+
+
+@cute.jit
+def _p8k_fc1_prod_loop_dual2(
+    w1_base_e: Int64,
+    n16_g_base: Int32,
+    n16_u_base: Int32,
+    pwarp: Int32,
+    ptid: Int32,
+    lane: Int32,
+    is_m64: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_bg: Uint32,
+    s_bu: Uint32,
+    s_tok: Uint32,
+    s_pair: Uint32,
+    s_lut_lo: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    l2_policy: Uint64,
+    hidden: int,
+    dual2_rate: int,
+    use_noalloc: bool,
+    lut_entries: int,
+    sign_xor_mode: str,
+    gated: bool,
+    tile_layout: str,
+    rate_s_bits_packed: int,
+    exact_n128: bool,
+):
+    r_hi, r_lo, lo_off, _, _ = dual2_plane_params(dual2_rate, tile_layout)
+    sb_stride = (
+        HYB4X32_RATE_SB32_BYTES[dual2_rate]
+        if str(tile_layout) == "hyb_4x32"
+        else P8K_RATE_SB_BYTES[dual2_rate]
+    )
+    _p8k_fc1_prod_loop_rate(
+        w1_base_e,
+        n16_g_base,
+        n16_u_base,
+        pwarp,
+        ptid,
+        lane,
+        is_m64,
+        s_a,
+        s_sfa,
+        s_bg,
+        s_bu,
+        s_tok,
+        s_pair,
+        packed_a_i64,
+        scale_flat_i64,
+        l2_policy,
+        hidden,
+        r_hi,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        gated,
+        sb_stride,
+        tile_layout,
+        rate_s_bits_packed=rate_s_bits_packed,
+        exact_n128=exact_n128,
+    )
+    b3_bar_sync(5, 384)
+    _p8k_fc1_stage_a_4p(
+        s_a,
+        s_sfa,
+        s_tok,
+        packed_a_i64,
+        scale_flat_i64,
+        ptid,
+        Int32(0),
+        Int32(0),
+        is_m64,
+        hidden,
+    )
+    _p8k_fc1_prod_loop_rate(
+        w1_base_e + Int64(lo_off),
+        n16_g_base,
+        n16_u_base,
+        pwarp,
+        ptid,
+        lane,
+        is_m64,
+        s_a,
+        s_sfa,
+        s_bg,
+        s_bu,
+        s_tok,
+        s_lut_lo,
+        packed_a_i64,
+        scale_flat_i64,
+        l2_policy,
+        hidden,
+        r_lo,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        gated,
+        sb_stride,
+        tile_layout,
+        rate_s_bits_packed=rate_s_bits_packed,
+        exact_n128=exact_n128,
+    )
 
 
 class Bvt33WsFc1M128SiluKernel:
@@ -1210,6 +1408,8 @@ class Bvt33WsFc1M128SiluKernel:
         use_pdl: bool = True,
         max_rregcount: int = 168,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -1225,6 +1425,13 @@ class Bvt33WsFc1M128SiluKernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -1320,11 +1527,8 @@ class Bvt33WsFc1M128SiluKernel:
 
         n_k32 = Int32(self.hidden // 32)
         exact_n128_fc1 = (self.inter % 128) == 0
-        allow_dual2 = str(self.sign_xor_mode) == "hyb_octant_dual2" or (
-            str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64")
-            and str(self.sign_xor_mode) == "pair_msb_swap"
-            and int(self.lut_entries) >= 4096
-        )
+        allow_dual2 = self.allow_dual2
+        allow_dual2_hi = self.allow_dual2_hi
         use_8p4c_m64 = self.gated and (
             (
                 str(self.tile_layout) == "hyb_n32k64"
@@ -1598,7 +1802,7 @@ class Bvt33WsFc1M128SiluKernel:
                                 if cutlass.const_expr(allow_dual2):
                                     s_lut_lo = s_pair + Uint32(self.lut_entries)
                                     if rate_p == Int32(8):
-                                        _p8k_fc1_prod_1plane_rate(
+                                        _p8k_fc1_prod_1plane_dual2(
                                             w1_base_e,
                                             n16_g_base,
                                             pwarp,
@@ -1610,129 +1814,135 @@ class Bvt33WsFc1M128SiluKernel:
                                             s_bg,
                                             s_tok,
                                             s_pair,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            l2_policy,
-                                            self.hidden,
-                                            3,
-                                            self.use_noalloc,
-                                            self.lut_entries,
-                                            self.sign_xor_mode,
-                                            1280,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=True,
-                                            n_n32_lim=n_n32_lim,
-                                            tile_layout=self.tile_layout,
-                                        )
-                                        b3_bar_sync(5, 384)
-                                        _p8k_fc1_stage_a_4p(
-                                            s_a,
-                                            s_sfa,
-                                            s_tok,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            ptid,
-                                            Int32(0),
-                                            Int32(0),
-                                            is_m64,
-                                            self.hidden,
-                                        )
-                                        _p8k_fc1_prod_1plane_rate(
-                                            w1_base_e + Int64(640),
-                                            n16_g_base,
-                                            pwarp,
-                                            ptid,
-                                            lane,
-                                            is_m64,
-                                            s_a,
-                                            s_sfa,
-                                            s_bg,
-                                            s_tok,
                                             s_lut_lo,
                                             packed_a_i64,
                                             scale_flat_i64,
                                             l2_policy,
                                             self.hidden,
-                                            3,
+                                            8,
                                             self.use_noalloc,
                                             self.lut_entries,
                                             self.sign_xor_mode,
-                                            1280,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=True,
-                                            n_n32_lim=n_n32_lim,
-                                            tile_layout=self.tile_layout,
+                                            self.rate_s_bits_packed,
+                                            exact_n128_fc1,
+                                            True,
+                                            n_n32_lim,
+                                            self.tile_layout,
                                         )
                                     else:
-                                        _p8k_fc1_prod_1plane_rate(
-                                            w1_base_e,
-                                            n16_g_base,
-                                            pwarp,
-                                            ptid,
-                                            lane,
-                                            is_m64,
-                                            s_a,
-                                            s_sfa,
-                                            s_bg,
-                                            s_tok,
-                                            s_pair,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            l2_policy,
-                                            self.hidden,
-                                            3,
-                                            self.use_noalloc,
-                                            self.lut_entries,
-                                            self.sign_xor_mode,
-                                            1152,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=True,
-                                            n_n32_lim=n_n32_lim,
-                                            tile_layout=self.tile_layout,
-                                        )
-                                        b3_bar_sync(5, 384)
-                                        _p8k_fc1_stage_a_4p(
-                                            s_a,
-                                            s_sfa,
-                                            s_tok,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            ptid,
-                                            Int32(0),
-                                            Int32(0),
-                                            is_m64,
-                                            self.hidden,
-                                        )
-                                        _p8k_fc1_prod_1plane_rate(
-                                            w1_base_e + Int64(640),
-                                            n16_g_base,
-                                            pwarp,
-                                            ptid,
-                                            lane,
-                                            is_m64,
-                                            s_a,
-                                            s_sfa,
-                                            s_bg,
-                                            s_tok,
-                                            s_lut_lo,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            l2_policy,
-                                            self.hidden,
-                                            1,
-                                            self.use_noalloc,
-                                            self.lut_entries,
-                                            self.sign_xor_mode,
-                                            1152,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=True,
-                                            n_n32_lim=n_n32_lim,
-                                            tile_layout=self.tile_layout,
-                                        )
+                                        if cutlass.const_expr(allow_dual2_hi):
+                                            if rate_p == Int32(12):
+                                                _p8k_fc1_prod_1plane_dual2(
+                                                    w1_base_e,
+                                                    n16_g_base,
+                                                    pwarp,
+                                                    ptid,
+                                                    lane,
+                                                    is_m64,
+                                                    s_a,
+                                                    s_sfa,
+                                                    s_bg,
+                                                    s_tok,
+                                                    s_pair,
+                                                    s_lut_lo,
+                                                    packed_a_i64,
+                                                    scale_flat_i64,
+                                                    l2_policy,
+                                                    self.hidden,
+                                                    12,
+                                                    self.use_noalloc,
+                                                    self.lut_entries,
+                                                    self.sign_xor_mode,
+                                                    self.rate_s_bits_packed,
+                                                    exact_n128_fc1,
+                                                    True,
+                                                    n_n32_lim,
+                                                    self.tile_layout,
+                                                )
+                                            elif rate_p == Int32(9):
+                                                _p8k_fc1_prod_1plane_dual2(
+                                                    w1_base_e,
+                                                    n16_g_base,
+                                                    pwarp,
+                                                    ptid,
+                                                    lane,
+                                                    is_m64,
+                                                    s_a,
+                                                    s_sfa,
+                                                    s_bg,
+                                                    s_tok,
+                                                    s_pair,
+                                                    s_lut_lo,
+                                                    packed_a_i64,
+                                                    scale_flat_i64,
+                                                    l2_policy,
+                                                    self.hidden,
+                                                    9,
+                                                    self.use_noalloc,
+                                                    self.lut_entries,
+                                                    self.sign_xor_mode,
+                                                    self.rate_s_bits_packed,
+                                                    exact_n128_fc1,
+                                                    True,
+                                                    n_n32_lim,
+                                                    self.tile_layout,
+                                                )
+                                            else:
+                                                _p8k_fc1_prod_1plane_dual2(
+                                                    w1_base_e,
+                                                    n16_g_base,
+                                                    pwarp,
+                                                    ptid,
+                                                    lane,
+                                                    is_m64,
+                                                    s_a,
+                                                    s_sfa,
+                                                    s_bg,
+                                                    s_tok,
+                                                    s_pair,
+                                                    s_lut_lo,
+                                                    packed_a_i64,
+                                                    scale_flat_i64,
+                                                    l2_policy,
+                                                    self.hidden,
+                                                    10,
+                                                    self.use_noalloc,
+                                                    self.lut_entries,
+                                                    self.sign_xor_mode,
+                                                    self.rate_s_bits_packed,
+                                                    exact_n128_fc1,
+                                                    True,
+                                                    n_n32_lim,
+                                                    self.tile_layout,
+                                                )
+                                        else:
+                                            _p8k_fc1_prod_1plane_dual2(
+                                                w1_base_e,
+                                                n16_g_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                is_m64,
+                                                s_a,
+                                                s_sfa,
+                                                s_bg,
+                                                s_tok,
+                                                s_pair,
+                                                s_lut_lo,
+                                                packed_a_i64,
+                                                scale_flat_i64,
+                                                l2_policy,
+                                                self.hidden,
+                                                12,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.rate_s_bits_packed,
+                                                exact_n128_fc1,
+                                                True,
+                                                n_n32_lim,
+                                                self.tile_layout,
+                                            )
                         else:
                             ptid = tid - Int32(256)
                             pwarp = warp - Int32(8)
@@ -1910,7 +2120,7 @@ class Bvt33WsFc1M128SiluKernel:
                                 if cutlass.const_expr(allow_dual2):
                                     s_lut_lo = s_pair + Uint32(self.lut_entries)
                                     if rate_p == Int32(8):
-                                        _p8k_fc1_prod_1plane_rate(
+                                        _p8k_fc1_prod_1plane_dual2(
                                             w1_base_e,
                                             n16_u_base,
                                             pwarp,
@@ -1922,105 +2132,135 @@ class Bvt33WsFc1M128SiluKernel:
                                             s_bu,
                                             s_tok,
                                             s_pair,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            l2_policy,
-                                            self.hidden,
-                                            3,
-                                            self.use_noalloc,
-                                            self.lut_entries,
-                                            self.sign_xor_mode,
-                                            1280,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=False,
-                                            n_n32_lim=n_n32_u_lim,
-                                            tile_layout=self.tile_layout,
-                                        )
-                                        b3_bar_sync(5, 384)
-                                        _p8k_fc1_prod_1plane_rate(
-                                            w1_base_e + Int64(640),
-                                            n16_u_base,
-                                            pwarp,
-                                            ptid,
-                                            lane,
-                                            is_m64,
-                                            s_a,
-                                            s_sfa,
-                                            s_bu,
-                                            s_tok,
                                             s_lut_lo,
                                             packed_a_i64,
                                             scale_flat_i64,
                                             l2_policy,
                                             self.hidden,
-                                            3,
+                                            8,
                                             self.use_noalloc,
                                             self.lut_entries,
                                             self.sign_xor_mode,
-                                            1280,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=False,
-                                            n_n32_lim=n_n32_u_lim,
-                                            tile_layout=self.tile_layout,
+                                            self.rate_s_bits_packed,
+                                            exact_n128_fc1,
+                                            False,
+                                            n_n32_u_lim,
+                                            self.tile_layout,
                                         )
                                     else:
-                                        _p8k_fc1_prod_1plane_rate(
-                                            w1_base_e,
-                                            n16_u_base,
-                                            pwarp,
-                                            ptid,
-                                            lane,
-                                            is_m64,
-                                            s_a,
-                                            s_sfa,
-                                            s_bu,
-                                            s_tok,
-                                            s_pair,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            l2_policy,
-                                            self.hidden,
-                                            3,
-                                            self.use_noalloc,
-                                            self.lut_entries,
-                                            self.sign_xor_mode,
-                                            1152,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=False,
-                                            n_n32_lim=n_n32_u_lim,
-                                            tile_layout=self.tile_layout,
-                                        )
-                                        b3_bar_sync(5, 384)
-                                        _p8k_fc1_prod_1plane_rate(
-                                            w1_base_e + Int64(640),
-                                            n16_u_base,
-                                            pwarp,
-                                            ptid,
-                                            lane,
-                                            is_m64,
-                                            s_a,
-                                            s_sfa,
-                                            s_bu,
-                                            s_tok,
-                                            s_lut_lo,
-                                            packed_a_i64,
-                                            scale_flat_i64,
-                                            l2_policy,
-                                            self.hidden,
-                                            1,
-                                            self.use_noalloc,
-                                            self.lut_entries,
-                                            self.sign_xor_mode,
-                                            1152,
-                                            rate_s_bits_packed=self.rate_s_bits_packed,
-                                            exact_n128=exact_n128_fc1,
-                                            stage_a=False,
-                                            n_n32_lim=n_n32_u_lim,
-                                            tile_layout=self.tile_layout,
-                                        )
+                                        if cutlass.const_expr(allow_dual2_hi):
+                                            if rate_p == Int32(12):
+                                                _p8k_fc1_prod_1plane_dual2(
+                                                    w1_base_e,
+                                                    n16_u_base,
+                                                    pwarp,
+                                                    ptid,
+                                                    lane,
+                                                    is_m64,
+                                                    s_a,
+                                                    s_sfa,
+                                                    s_bu,
+                                                    s_tok,
+                                                    s_pair,
+                                                    s_lut_lo,
+                                                    packed_a_i64,
+                                                    scale_flat_i64,
+                                                    l2_policy,
+                                                    self.hidden,
+                                                    12,
+                                                    self.use_noalloc,
+                                                    self.lut_entries,
+                                                    self.sign_xor_mode,
+                                                    self.rate_s_bits_packed,
+                                                    exact_n128_fc1,
+                                                    False,
+                                                    n_n32_u_lim,
+                                                    self.tile_layout,
+                                                )
+                                            elif rate_p == Int32(9):
+                                                _p8k_fc1_prod_1plane_dual2(
+                                                    w1_base_e,
+                                                    n16_u_base,
+                                                    pwarp,
+                                                    ptid,
+                                                    lane,
+                                                    is_m64,
+                                                    s_a,
+                                                    s_sfa,
+                                                    s_bu,
+                                                    s_tok,
+                                                    s_pair,
+                                                    s_lut_lo,
+                                                    packed_a_i64,
+                                                    scale_flat_i64,
+                                                    l2_policy,
+                                                    self.hidden,
+                                                    9,
+                                                    self.use_noalloc,
+                                                    self.lut_entries,
+                                                    self.sign_xor_mode,
+                                                    self.rate_s_bits_packed,
+                                                    exact_n128_fc1,
+                                                    False,
+                                                    n_n32_u_lim,
+                                                    self.tile_layout,
+                                                )
+                                            else:
+                                                _p8k_fc1_prod_1plane_dual2(
+                                                    w1_base_e,
+                                                    n16_u_base,
+                                                    pwarp,
+                                                    ptid,
+                                                    lane,
+                                                    is_m64,
+                                                    s_a,
+                                                    s_sfa,
+                                                    s_bu,
+                                                    s_tok,
+                                                    s_pair,
+                                                    s_lut_lo,
+                                                    packed_a_i64,
+                                                    scale_flat_i64,
+                                                    l2_policy,
+                                                    self.hidden,
+                                                    10,
+                                                    self.use_noalloc,
+                                                    self.lut_entries,
+                                                    self.sign_xor_mode,
+                                                    self.rate_s_bits_packed,
+                                                    exact_n128_fc1,
+                                                    False,
+                                                    n_n32_u_lim,
+                                                    self.tile_layout,
+                                                )
+                                        else:
+                                            _p8k_fc1_prod_1plane_dual2(
+                                                w1_base_e,
+                                                n16_u_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                is_m64,
+                                                s_a,
+                                                s_sfa,
+                                                s_bu,
+                                                s_tok,
+                                                s_pair,
+                                                s_lut_lo,
+                                                packed_a_i64,
+                                                scale_flat_i64,
+                                                l2_policy,
+                                                self.hidden,
+                                                12,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.rate_s_bits_packed,
+                                                exact_n128_fc1,
+                                                False,
+                                                n_n32_u_lim,
+                                                self.tile_layout,
+                                            )
                         b3_bar_arrive(5, 384)
                     else:
                         n8_base = warp * Int32(4)
@@ -2122,6 +2362,54 @@ class Bvt33WsFc1M128SiluKernel:
                                         else:
                                             b3_bar_arrive(4, 384)
                                     k32 = k32 + Int32(1)
+                            else:
+                                if cutlass.const_expr(allow_dual2_hi):
+                                    if rate_c == Int32(9) or rate_c == Int32(10):
+                                        b3_bar_sync(5, 384)
+                                        k32 = Int32(0)
+                                        while k32 < n_k32:
+                                            b_stg = k32 & Int32(1)
+                                            a_cur = k32 & Int32(3)
+                                            if b_stg == Int32(0):
+                                                b3_bar_sync(1, 384)
+                                            else:
+                                                b3_bar_sync(2, 384)
+                                            _p8k_fc1_cons_k32_4m(
+                                                g_acc,
+                                                s_a,
+                                                s_sfa,
+                                                s_bg,
+                                                a_cur,
+                                                b_stg,
+                                                Int32(0),
+                                                n8_base,
+                                                lane,
+                                                ld_r_loc,
+                                                ld_c_hi,
+                                                sfa_off,
+                                                124,
+                                            )
+                                            _p8k_fc1_cons_k32_4m(
+                                                u_acc,
+                                                s_a,
+                                                s_sfa,
+                                                s_bu,
+                                                a_cur,
+                                                b_stg,
+                                                Int32(0),
+                                                n8_base,
+                                                lane,
+                                                ld_r_loc,
+                                                ld_c_hi,
+                                                sfa_off,
+                                                124,
+                                            )
+                                            if k32 + Int32(2) < n_k32:
+                                                if b_stg == Int32(0):
+                                                    b3_bar_arrive(3, 384)
+                                                else:
+                                                    b3_bar_arrive(4, 384)
+                                            k32 = k32 + Int32(1)
                         b3_bar_sync(5, 384)
                         g_id = lane >> Int32(2)
                         t_id = lane & Int32(3)
@@ -2405,7 +2693,7 @@ class Bvt33WsFc1M128SiluKernel:
                             if cutlass.const_expr(allow_dual2):
                                 s_lut_lo = s_pair + Uint32(self.lut_entries)
                                 if rate_p == Int32(8):
-                                    _p8k_fc1_prod_loop_rate(
+                                    _p8k_fc1_prod_loop_dual2(
                                         w1_base_e,
                                         n16_g_base,
                                         n16_u_base,
@@ -2419,149 +2707,138 @@ class Bvt33WsFc1M128SiluKernel:
                                         s_bu,
                                         s_tok,
                                         s_pair,
-                                        packed_a_i64,
-                                        scale_flat_i64,
-                                        l2_policy,
-                                        self.hidden,
-                                        3,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        self.gated,
-                                        640
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1280,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                        exact_n128=exact_n128_fc1,
-                                    )
-                                    b3_bar_sync(5, 384)
-                                    _p8k_fc1_stage_a_4p(
-                                        s_a,
-                                        s_sfa,
-                                        s_tok,
-                                        packed_a_i64,
-                                        scale_flat_i64,
-                                        ptid,
-                                        Int32(0),
-                                        Int32(0),
-                                        is_m64,
-                                        self.hidden,
-                                    )
-                                    _p8k_fc1_prod_loop_rate(
-                                        w1_base_e
-                                        + Int64(
-                                            320
-                                            if str(self.tile_layout) == "hyb_4x32"
-                                            else 640
-                                        ),
-                                        n16_g_base,
-                                        n16_u_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        is_m64,
-                                        s_a,
-                                        s_sfa,
-                                        s_bg,
-                                        s_bu,
-                                        s_tok,
                                         s_lut_lo,
                                         packed_a_i64,
                                         scale_flat_i64,
                                         l2_policy,
                                         self.hidden,
-                                        3,
+                                        8,
                                         self.use_noalloc,
                                         self.lut_entries,
                                         self.sign_xor_mode,
                                         self.gated,
-                                        640
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1280,
                                         self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                        exact_n128=exact_n128_fc1,
+                                        self.rate_s_bits_packed,
+                                        exact_n128_fc1,
                                     )
                                 else:
-                                    _p8k_fc1_prod_loop_rate(
-                                        w1_base_e,
-                                        n16_g_base,
-                                        n16_u_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        is_m64,
-                                        s_a,
-                                        s_sfa,
-                                        s_bg,
-                                        s_bu,
-                                        s_tok,
-                                        s_pair,
-                                        packed_a_i64,
-                                        scale_flat_i64,
-                                        l2_policy,
-                                        self.hidden,
-                                        3,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        self.gated,
-                                        576
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1152,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                        exact_n128=exact_n128_fc1,
-                                    )
-                                    b3_bar_sync(5, 384)
-                                    _p8k_fc1_stage_a_4p(
-                                        s_a,
-                                        s_sfa,
-                                        s_tok,
-                                        packed_a_i64,
-                                        scale_flat_i64,
-                                        ptid,
-                                        Int32(0),
-                                        Int32(0),
-                                        is_m64,
-                                        self.hidden,
-                                    )
-                                    _p8k_fc1_prod_loop_rate(
-                                        w1_base_e
-                                        + Int64(
-                                            320
-                                            if str(self.tile_layout) == "hyb_4x32"
-                                            else 640
-                                        ),
-                                        n16_g_base,
-                                        n16_u_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        is_m64,
-                                        s_a,
-                                        s_sfa,
-                                        s_bg,
-                                        s_bu,
-                                        s_tok,
-                                        s_lut_lo,
-                                        packed_a_i64,
-                                        scale_flat_i64,
-                                        l2_policy,
-                                        self.hidden,
-                                        1,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        self.gated,
-                                        576
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1152,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                        exact_n128=exact_n128_fc1,
-                                    )
+                                    if cutlass.const_expr(allow_dual2_hi):
+                                        if rate_p == Int32(12):
+                                            _p8k_fc1_prod_loop_dual2(
+                                                w1_base_e,
+                                                n16_g_base,
+                                                n16_u_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                is_m64,
+                                                s_a,
+                                                s_sfa,
+                                                s_bg,
+                                                s_bu,
+                                                s_tok,
+                                                s_pair,
+                                                s_lut_lo,
+                                                packed_a_i64,
+                                                scale_flat_i64,
+                                                l2_policy,
+                                                self.hidden,
+                                                12,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.gated,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                                exact_n128_fc1,
+                                            )
+                                        elif rate_p == Int32(9):
+                                            _p8k_fc1_prod_loop_dual2(
+                                                w1_base_e,
+                                                n16_g_base,
+                                                n16_u_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                is_m64,
+                                                s_a,
+                                                s_sfa,
+                                                s_bg,
+                                                s_bu,
+                                                s_tok,
+                                                s_pair,
+                                                s_lut_lo,
+                                                packed_a_i64,
+                                                scale_flat_i64,
+                                                l2_policy,
+                                                self.hidden,
+                                                9,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.gated,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                                exact_n128_fc1,
+                                            )
+                                        else:
+                                            _p8k_fc1_prod_loop_dual2(
+                                                w1_base_e,
+                                                n16_g_base,
+                                                n16_u_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                is_m64,
+                                                s_a,
+                                                s_sfa,
+                                                s_bg,
+                                                s_bu,
+                                                s_tok,
+                                                s_pair,
+                                                s_lut_lo,
+                                                packed_a_i64,
+                                                scale_flat_i64,
+                                                l2_policy,
+                                                self.hidden,
+                                                10,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.gated,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                                exact_n128_fc1,
+                                            )
+                                    else:
+                                        _p8k_fc1_prod_loop_dual2(
+                                            w1_base_e,
+                                            n16_g_base,
+                                            n16_u_base,
+                                            pwarp,
+                                            ptid,
+                                            lane,
+                                            is_m64,
+                                            s_a,
+                                            s_sfa,
+                                            s_bg,
+                                            s_bu,
+                                            s_tok,
+                                            s_pair,
+                                            s_lut_lo,
+                                            packed_a_i64,
+                                            scale_flat_i64,
+                                            l2_policy,
+                                            self.hidden,
+                                            12,
+                                            self.use_noalloc,
+                                            self.lut_entries,
+                                            self.sign_xor_mode,
+                                            self.gated,
+                                            self.tile_layout,
+                                            self.rate_s_bits_packed,
+                                            exact_n128_fc1,
+                                        )
                         b3_bar_arrive(5, 384)
                     else:
                         m_grp = warp >> Int32(2)
@@ -2658,6 +2935,42 @@ class Bvt33WsFc1M128SiluKernel:
                                             else:
                                                 b3_bar_arrive(4, 384)
                                         k32 = k32 + Int32(1)
+                                else:
+                                    if cutlass.const_expr(allow_dual2_hi):
+                                        if rate_c == Int32(9) or rate_c == Int32(10):
+                                            b3_bar_sync(5, 384)
+                                            k32 = Int32(0)
+                                            while k32 < n_k32:
+                                                b_stg = k32 & Int32(1)
+                                                a_cur = k32 & Int32(3)
+                                                if b_stg == Int32(0):
+                                                    b3_bar_sync(1, 384)
+                                                else:
+                                                    b3_bar_sync(2, 384)
+                                                if cutlass.const_expr(
+                                                    self.gated
+                                                ) or m_grp == Int32(0):
+                                                    _p8k_fc1_cons_k32_4m(
+                                                        g_acc,
+                                                        s_a,
+                                                        s_sfa,
+                                                        s_b_my,
+                                                        a_cur,
+                                                        b_stg,
+                                                        Int32(0),
+                                                        n8_base,
+                                                        lane,
+                                                        ld_r_loc,
+                                                        ld_c_hi,
+                                                        sfa_off,
+                                                        124,
+                                                    )
+                                                if k32 + Int32(2) < n_k32:
+                                                    if b_stg == Int32(0):
+                                                        b3_bar_arrive(3, 384)
+                                                    else:
+                                                        b3_bar_arrive(4, 384)
+                                                k32 = k32 + Int32(1)
                             b3_bar_sync(5, 384)
                             g_id = lane >> Int32(2)
                             t_id = lane & Int32(3)
@@ -2823,6 +3136,55 @@ class Bvt33WsFc1M128SiluKernel:
                                             else:
                                                 b3_bar_arrive(4, 384)
                                         k32 = k32 + Int32(1)
+                                else:
+                                    if cutlass.const_expr(allow_dual2_hi):
+                                        if rate_c == Int32(9) or rate_c == Int32(10):
+                                            b3_bar_sync(5, 384)
+                                            k32 = Int32(0)
+                                            while k32 < n_k32:
+                                                b_stg = k32 & Int32(1)
+                                                a_cur = k32 & Int32(3)
+                                                if b_stg == Int32(0):
+                                                    b3_bar_sync(1, 384)
+                                                else:
+                                                    b3_bar_sync(2, 384)
+                                                _p8k_fc1_cons_k32_4m(
+                                                    g_acc,
+                                                    s_a,
+                                                    s_sfa,
+                                                    s_bg,
+                                                    a_cur,
+                                                    b_stg,
+                                                    m_base,
+                                                    n8_base,
+                                                    lane,
+                                                    ld_r_loc,
+                                                    ld_c_hi,
+                                                    sfa_off,
+                                                    124,
+                                                )
+                                                if cutlass.const_expr(self.gated):
+                                                    _p8k_fc1_cons_k32_4m(
+                                                        u_acc,
+                                                        s_a,
+                                                        s_sfa,
+                                                        s_bu,
+                                                        a_cur,
+                                                        b_stg,
+                                                        m_base,
+                                                        n8_base,
+                                                        lane,
+                                                        ld_r_loc,
+                                                        ld_c_hi,
+                                                        sfa_off,
+                                                        124,
+                                                    )
+                                                if k32 + Int32(2) < n_k32:
+                                                    if b_stg == Int32(0):
+                                                        b3_bar_arrive(3, 384)
+                                                    else:
+                                                        b3_bar_arrive(4, 384)
+                                                k32 = k32 + Int32(1)
                             b3_bar_sync(5, 384)
                             g_id = lane >> Int32(2)
                             t_id = lane & Int32(3)
@@ -3992,70 +4354,37 @@ def _p8k_fc2_cons_k32_8m(
         )
         sfa = b3_ld_shared_u8(sfa_stg_base + Uint32(mr + sfa_off))
         o = (acc_off + mi) * 16
-        res = (
-            b33_mma_4x_e4m3_sfb127(
-                acc[o + 0],
-                acc[o + 1],
-                acc[o + 2],
-                acc[o + 3],
-                acc[o + 4],
-                acc[o + 5],
-                acc[o + 6],
-                acc[o + 7],
-                acc[o + 8],
-                acc[o + 9],
-                acc[o + 10],
-                acc[o + 11],
-                acc[o + 12],
-                acc[o + 13],
-                acc[o + 14],
-                acc[o + 15],
-                a0,
-                a1,
-                a2,
-                a3,
-                b00,
-                b01,
-                b10,
-                b11,
-                b20,
-                b21,
-                b30,
-                b31,
-                sfa,
-            )
-            if cutlass.const_expr(int(sfb_scale) == 127)
-            else b33_mma_4x_e4m3_sfb125(
-                acc[o + 0],
-                acc[o + 1],
-                acc[o + 2],
-                acc[o + 3],
-                acc[o + 4],
-                acc[o + 5],
-                acc[o + 6],
-                acc[o + 7],
-                acc[o + 8],
-                acc[o + 9],
-                acc[o + 10],
-                acc[o + 11],
-                acc[o + 12],
-                acc[o + 13],
-                acc[o + 14],
-                acc[o + 15],
-                a0,
-                a1,
-                a2,
-                a3,
-                b00,
-                b01,
-                b10,
-                b11,
-                b20,
-                b21,
-                b30,
-                b31,
-                sfa,
-            )
+        res = b33_mma_4x_e4m3_sfb_const(
+            acc[o + 0],
+            acc[o + 1],
+            acc[o + 2],
+            acc[o + 3],
+            acc[o + 4],
+            acc[o + 5],
+            acc[o + 6],
+            acc[o + 7],
+            acc[o + 8],
+            acc[o + 9],
+            acc[o + 10],
+            acc[o + 11],
+            acc[o + 12],
+            acc[o + 13],
+            acc[o + 14],
+            acc[o + 15],
+            a0,
+            a1,
+            a2,
+            a3,
+            b00,
+            b01,
+            b10,
+            b11,
+            b20,
+            b21,
+            b30,
+            b31,
+            sfa,
+            sfb_scale,
         )
         for ii in cutlass.range_constexpr(16):
             acc[o + ii] = res[ii]
@@ -4163,6 +4492,194 @@ class Bvt33CastF32ToBf16Kernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+@cute.jit
+def _p8k_fc2_prod_4p_dual2(
+    w2_base_e: Int64,
+    n16_base: Int32,
+    pwarp: Int32,
+    ptid: Int32,
+    lane: Int32,
+    t_off_m: Int32,
+    t_cnt_m: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_b: Uint32,
+    s_pair: Uint32,
+    s_lut_lo: Uint32,
+    ia_i64: Int64,
+    isf_i64: Int64,
+    l2_policy: Uint64,
+    inter: int,
+    dual2_rate: int,
+    use_noalloc: bool,
+    lut_entries: int,
+    sign_xor_mode: str,
+    tile_layout: str,
+    rate_s_bits_packed: int,
+):
+    r_hi, r_lo, lo_off, _, _ = dual2_plane_params(dual2_rate, tile_layout)
+    sb_stride = (
+        HYB4X32_RATE_SB32_BYTES[dual2_rate]
+        if str(tile_layout) == "hyb_4x32"
+        else P8K_RATE_SB_BYTES[dual2_rate]
+    )
+    _p8k_fc2_prod_4p_rate(
+        w2_base_e,
+        n16_base,
+        pwarp,
+        ptid,
+        lane,
+        t_off_m,
+        t_cnt_m,
+        s_a,
+        s_sfa,
+        s_b,
+        s_pair,
+        ia_i64,
+        isf_i64,
+        l2_policy,
+        inter,
+        r_hi,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        sb_stride,
+        tile_layout,
+        rate_s_bits_packed=rate_s_bits_packed,
+    )
+    b3_bar_sync(5, 192)
+    _p8k_fc2_stage_a_m64_4p(
+        s_a,
+        s_sfa,
+        ia_i64,
+        isf_i64,
+        t_off_m,
+        t_cnt_m,
+        ptid,
+        Int32(0),
+        Int32(0),
+        inter,
+    )
+    _p8k_fc2_prod_4p_rate(
+        w2_base_e + Int64(lo_off),
+        n16_base,
+        pwarp,
+        ptid,
+        lane,
+        t_off_m,
+        t_cnt_m,
+        s_a,
+        s_sfa,
+        s_b,
+        s_lut_lo,
+        ia_i64,
+        isf_i64,
+        l2_policy,
+        inter,
+        r_lo,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        sb_stride,
+        tile_layout,
+        rate_s_bits_packed=rate_s_bits_packed,
+    )
+
+
+@cute.jit
+def _p8k_fc2_prod_2p_dual2(
+    w2_base_e: Int64,
+    n16_base: Int32,
+    pwarp: Int32,
+    ptid: Int32,
+    lane: Int32,
+    t_off_m: Int32,
+    t_cnt_m: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_b: Uint32,
+    s_pair: Uint32,
+    s_lut_lo: Uint32,
+    ia_i64: Int64,
+    isf_i64: Int64,
+    l2_policy: Uint64,
+    inter: int,
+    dual2_rate: int,
+    use_noalloc: bool,
+    lut_entries: int,
+    sign_xor_mode: str,
+    tile_layout: str,
+    rate_s_bits_packed: int,
+):
+    r_hi, r_lo, lo_off, _, _ = dual2_plane_params(dual2_rate, tile_layout)
+    sb_stride = (
+        HYB4X32_RATE_SB32_BYTES[dual2_rate]
+        if str(tile_layout) == "hyb_4x32"
+        else P8K_RATE_SB_BYTES[dual2_rate]
+    )
+    _p8k_fc2_prod_2p_rate(
+        w2_base_e,
+        n16_base,
+        pwarp,
+        ptid,
+        lane,
+        t_off_m,
+        t_cnt_m,
+        s_a,
+        s_sfa,
+        s_b,
+        s_pair,
+        ia_i64,
+        isf_i64,
+        l2_policy,
+        inter,
+        r_hi,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        sb_stride,
+        tile_layout,
+        rate_s_bits_packed=rate_s_bits_packed,
+    )
+    b3_bar_sync(5, 192)
+    _p8k_fc2_stage_a_m128_2p(
+        s_a,
+        s_sfa,
+        ia_i64,
+        isf_i64,
+        t_off_m,
+        t_cnt_m,
+        ptid,
+        Int32(0),
+        Int32(0),
+        inter,
+    )
+    _p8k_fc2_prod_2p_rate(
+        w2_base_e + Int64(lo_off),
+        n16_base,
+        pwarp,
+        ptid,
+        lane,
+        t_off_m,
+        t_cnt_m,
+        s_a,
+        s_sfa,
+        s_b,
+        s_lut_lo,
+        ia_i64,
+        isf_i64,
+        l2_policy,
+        inter,
+        r_lo,
+        use_noalloc,
+        lut_entries,
+        sign_xor_mode,
+        sb_stride,
+        tile_layout,
+        rate_s_bits_packed=rate_s_bits_packed,
+    )
+
+
 class Bvt33WsFc2M128Kernel:
     max_rregcount = 168
 
@@ -4181,6 +4698,8 @@ class Bvt33WsFc2M128Kernel:
         max_rregcount: int = 168,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
         route_out_fp16: bool = False,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -4194,6 +4713,13 @@ class Bvt33WsFc2M128Kernel:
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
         self.route_out_fp16 = bool(route_out_fp16)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -4539,20 +5065,10 @@ class Bvt33WsFc2M128Kernel:
                                 rate_s_bits_packed=self.rate_s_bits_packed,
                             )
                         else:
-                            if cutlass.const_expr(
-                                (
-                                    str(self.sign_xor_mode) == "hyb_octant_dual2"
-                                    or (
-                                        str(self.tile_layout)
-                                        in ("hyb_4x32", "hyb_n32k64")
-                                        and str(self.sign_xor_mode) == "pair_msb_swap"
-                                        and int(self.lut_entries) >= 4096
-                                    )
-                                )
-                            ):
+                            if cutlass.const_expr(self.allow_dual2):
                                 s_lut_lo = s_pair + Uint32(self.lut_entries)
                                 if rate_m == Int32(8):
-                                    _p8k_fc2_prod_4p_rate(
+                                    _p8k_fc2_prod_4p_dual2(
                                         w2_base_e,
                                         n16_base,
                                         pwarp,
@@ -4564,135 +5080,120 @@ class Bvt33WsFc2M128Kernel:
                                         s_sfa,
                                         s_b,
                                         s_pair,
-                                        ia_i64,
-                                        isf_i64,
-                                        l2_policy,
-                                        self.inter,
-                                        3,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        640
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1280,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                    )
-                                    b3_bar_sync(5, 192)
-                                    _p8k_fc2_stage_a_m64_4p(
-                                        s_a,
-                                        s_sfa,
-                                        ia_i64,
-                                        isf_i64,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        ptid,
-                                        Int32(0),
-                                        Int32(0),
-                                        self.inter,
-                                    )
-                                    _p8k_fc2_prod_4p_rate(
-                                        w2_base_e
-                                        + Int64(
-                                            320
-                                            if str(self.tile_layout) == "hyb_4x32"
-                                            else 640
-                                        ),
-                                        n16_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        s_a,
-                                        s_sfa,
-                                        s_b,
                                         s_lut_lo,
                                         ia_i64,
                                         isf_i64,
                                         l2_policy,
                                         self.inter,
-                                        3,
+                                        8,
                                         self.use_noalloc,
                                         self.lut_entries,
                                         self.sign_xor_mode,
-                                        640
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1280,
                                         self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
+                                        self.rate_s_bits_packed,
                                     )
                                 else:
-                                    _p8k_fc2_prod_4p_rate(
-                                        w2_base_e,
-                                        n16_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        s_a,
-                                        s_sfa,
-                                        s_b,
-                                        s_pair,
-                                        ia_i64,
-                                        isf_i64,
-                                        l2_policy,
-                                        self.inter,
-                                        3,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        576
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1152,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                    )
-                                    b3_bar_sync(5, 192)
-                                    _p8k_fc2_stage_a_m64_4p(
-                                        s_a,
-                                        s_sfa,
-                                        ia_i64,
-                                        isf_i64,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        ptid,
-                                        Int32(0),
-                                        Int32(0),
-                                        self.inter,
-                                    )
-                                    _p8k_fc2_prod_4p_rate(
-                                        w2_base_e
-                                        + Int64(
-                                            320
-                                            if str(self.tile_layout) == "hyb_4x32"
-                                            else 640
-                                        ),
-                                        n16_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        s_a,
-                                        s_sfa,
-                                        s_b,
-                                        s_lut_lo,
-                                        ia_i64,
-                                        isf_i64,
-                                        l2_policy,
-                                        self.inter,
-                                        1,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        576
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1152,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                    )
+                                    if cutlass.const_expr(self.allow_dual2_hi):
+                                        if rate_m == Int32(12):
+                                            _p8k_fc2_prod_4p_dual2(
+                                                w2_base_e,
+                                                n16_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                t_off_m,
+                                                t_cnt_m,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                s_pair,
+                                                s_lut_lo,
+                                                ia_i64,
+                                                isf_i64,
+                                                l2_policy,
+                                                self.inter,
+                                                12,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                            )
+                                        elif rate_m == Int32(9):
+                                            _p8k_fc2_prod_4p_dual2(
+                                                w2_base_e,
+                                                n16_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                t_off_m,
+                                                t_cnt_m,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                s_pair,
+                                                s_lut_lo,
+                                                ia_i64,
+                                                isf_i64,
+                                                l2_policy,
+                                                self.inter,
+                                                9,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                            )
+                                        else:
+                                            _p8k_fc2_prod_4p_dual2(
+                                                w2_base_e,
+                                                n16_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                t_off_m,
+                                                t_cnt_m,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                s_pair,
+                                                s_lut_lo,
+                                                ia_i64,
+                                                isf_i64,
+                                                l2_policy,
+                                                self.inter,
+                                                10,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                            )
+                                    else:
+                                        _p8k_fc2_prod_4p_dual2(
+                                            w2_base_e,
+                                            n16_base,
+                                            pwarp,
+                                            ptid,
+                                            lane,
+                                            t_off_m,
+                                            t_cnt_m,
+                                            s_a,
+                                            s_sfa,
+                                            s_b,
+                                            s_pair,
+                                            s_lut_lo,
+                                            ia_i64,
+                                            isf_i64,
+                                            l2_policy,
+                                            self.inter,
+                                            12,
+                                            self.use_noalloc,
+                                            self.lut_entries,
+                                            self.sign_xor_mode,
+                                            self.tile_layout,
+                                            self.rate_s_bits_packed,
+                                        )
                         b3_bar_arrive(5, 192)
                         b3_bar_sync(6, 192)
                         rr = warp
@@ -4784,16 +5285,7 @@ class Bvt33WsFc2M128Kernel:
                                 else:
                                     b3_bar_arrive(4, 192)
                             k32 = k32 + Int32(1)
-                        if cutlass.const_expr(
-                            (
-                                str(self.sign_xor_mode) == "hyb_octant_dual2"
-                                or (
-                                    str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64")
-                                    and str(self.sign_xor_mode) == "pair_msb_swap"
-                                    and int(self.lut_entries) >= 4096
-                                )
-                            )
-                        ):
+                        if cutlass.const_expr(self.allow_dual2):
                             if rate_m == Int32(8) or rate_m == Int32(12):
                                 b3_bar_sync(5, 192)
                                 k32 = Int32(0)
@@ -4842,6 +5334,56 @@ class Bvt33WsFc2M128Kernel:
                                         else:
                                             b3_bar_arrive(4, 192)
                                     k32 = k32 + Int32(1)
+                            else:
+                                if cutlass.const_expr(self.allow_dual2_hi):
+                                    if rate_m == Int32(9) or rate_m == Int32(10):
+                                        b3_bar_sync(5, 192)
+                                        k32 = Int32(0)
+                                        while k32 < n_k32:
+                                            b_stg = k32 & Int32(1)
+                                            a_cur = k32 & Int32(3)
+                                            if b_stg == Int32(0):
+                                                b3_bar_sync(1, 192)
+                                            else:
+                                                b3_bar_sync(2, 192)
+                                            _p8k_fc2_cons_k32_8m(
+                                                acc,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                a_cur,
+                                                b_stg,
+                                                n8_base,
+                                                lane,
+                                                ld_r_loc,
+                                                ld_c_hi,
+                                                sfa_off,
+                                                4,
+                                                0,
+                                                124,
+                                            )
+                                            _p8k_fc2_cons_k32_8m(
+                                                acc,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                a_cur,
+                                                b_stg,
+                                                n8_base + Int32(4),
+                                                lane,
+                                                ld_r_loc,
+                                                ld_c_hi,
+                                                sfa_off,
+                                                4,
+                                                4,
+                                                124,
+                                            )
+                                            if k32 + Int32(2) < n_k32:
+                                                if b_stg == Int32(0):
+                                                    b3_bar_arrive(3, 192)
+                                                else:
+                                                    b3_bar_arrive(4, 192)
+                                            k32 = k32 + Int32(1)
                         b3_bar_sync(5, 192)
                         rs_base = Int64(w2_scales_ptr.toint()) + (
                             Int64(eid_m) * Int64(self.hidden)
@@ -5132,20 +5674,10 @@ class Bvt33WsFc2M128Kernel:
                                 rate_s_bits_packed=self.rate_s_bits_packed,
                             )
                         else:
-                            if cutlass.const_expr(
-                                (
-                                    str(self.sign_xor_mode) == "hyb_octant_dual2"
-                                    or (
-                                        str(self.tile_layout)
-                                        in ("hyb_4x32", "hyb_n32k64")
-                                        and str(self.sign_xor_mode) == "pair_msb_swap"
-                                        and int(self.lut_entries) >= 4096
-                                    )
-                                )
-                            ):
+                            if cutlass.const_expr(self.allow_dual2):
                                 s_lut_lo = s_pair + Uint32(self.lut_entries)
                                 if rate_m == Int32(8):
-                                    _p8k_fc2_prod_2p_rate(
+                                    _p8k_fc2_prod_2p_dual2(
                                         w2_base_e,
                                         n16_base,
                                         pwarp,
@@ -5157,135 +5689,120 @@ class Bvt33WsFc2M128Kernel:
                                         s_sfa,
                                         s_b,
                                         s_pair,
-                                        ia_i64,
-                                        isf_i64,
-                                        l2_policy,
-                                        self.inter,
-                                        3,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        640
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1280,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                    )
-                                    b3_bar_sync(5, 192)
-                                    _p8k_fc2_stage_a_m128_2p(
-                                        s_a,
-                                        s_sfa,
-                                        ia_i64,
-                                        isf_i64,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        ptid,
-                                        Int32(0),
-                                        Int32(0),
-                                        self.inter,
-                                    )
-                                    _p8k_fc2_prod_2p_rate(
-                                        w2_base_e
-                                        + Int64(
-                                            320
-                                            if str(self.tile_layout) == "hyb_4x32"
-                                            else 640
-                                        ),
-                                        n16_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        s_a,
-                                        s_sfa,
-                                        s_b,
                                         s_lut_lo,
                                         ia_i64,
                                         isf_i64,
                                         l2_policy,
                                         self.inter,
-                                        3,
+                                        8,
                                         self.use_noalloc,
                                         self.lut_entries,
                                         self.sign_xor_mode,
-                                        640
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1280,
                                         self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
+                                        self.rate_s_bits_packed,
                                     )
                                 else:
-                                    _p8k_fc2_prod_2p_rate(
-                                        w2_base_e,
-                                        n16_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        s_a,
-                                        s_sfa,
-                                        s_b,
-                                        s_pair,
-                                        ia_i64,
-                                        isf_i64,
-                                        l2_policy,
-                                        self.inter,
-                                        3,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        576
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1152,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                    )
-                                    b3_bar_sync(5, 192)
-                                    _p8k_fc2_stage_a_m128_2p(
-                                        s_a,
-                                        s_sfa,
-                                        ia_i64,
-                                        isf_i64,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        ptid,
-                                        Int32(0),
-                                        Int32(0),
-                                        self.inter,
-                                    )
-                                    _p8k_fc2_prod_2p_rate(
-                                        w2_base_e
-                                        + Int64(
-                                            320
-                                            if str(self.tile_layout) == "hyb_4x32"
-                                            else 640
-                                        ),
-                                        n16_base,
-                                        pwarp,
-                                        ptid,
-                                        lane,
-                                        t_off_m,
-                                        t_cnt_m,
-                                        s_a,
-                                        s_sfa,
-                                        s_b,
-                                        s_lut_lo,
-                                        ia_i64,
-                                        isf_i64,
-                                        l2_policy,
-                                        self.inter,
-                                        1,
-                                        self.use_noalloc,
-                                        self.lut_entries,
-                                        self.sign_xor_mode,
-                                        576
-                                        if str(self.tile_layout) == "hyb_4x32"
-                                        else 1152,
-                                        self.tile_layout,
-                                        rate_s_bits_packed=self.rate_s_bits_packed,
-                                    )
+                                    if cutlass.const_expr(self.allow_dual2_hi):
+                                        if rate_m == Int32(12):
+                                            _p8k_fc2_prod_2p_dual2(
+                                                w2_base_e,
+                                                n16_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                t_off_m,
+                                                t_cnt_m,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                s_pair,
+                                                s_lut_lo,
+                                                ia_i64,
+                                                isf_i64,
+                                                l2_policy,
+                                                self.inter,
+                                                12,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                            )
+                                        elif rate_m == Int32(9):
+                                            _p8k_fc2_prod_2p_dual2(
+                                                w2_base_e,
+                                                n16_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                t_off_m,
+                                                t_cnt_m,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                s_pair,
+                                                s_lut_lo,
+                                                ia_i64,
+                                                isf_i64,
+                                                l2_policy,
+                                                self.inter,
+                                                9,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                            )
+                                        else:
+                                            _p8k_fc2_prod_2p_dual2(
+                                                w2_base_e,
+                                                n16_base,
+                                                pwarp,
+                                                ptid,
+                                                lane,
+                                                t_off_m,
+                                                t_cnt_m,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                s_pair,
+                                                s_lut_lo,
+                                                ia_i64,
+                                                isf_i64,
+                                                l2_policy,
+                                                self.inter,
+                                                10,
+                                                self.use_noalloc,
+                                                self.lut_entries,
+                                                self.sign_xor_mode,
+                                                self.tile_layout,
+                                                self.rate_s_bits_packed,
+                                            )
+                                    else:
+                                        _p8k_fc2_prod_2p_dual2(
+                                            w2_base_e,
+                                            n16_base,
+                                            pwarp,
+                                            ptid,
+                                            lane,
+                                            t_off_m,
+                                            t_cnt_m,
+                                            s_a,
+                                            s_sfa,
+                                            s_b,
+                                            s_pair,
+                                            s_lut_lo,
+                                            ia_i64,
+                                            isf_i64,
+                                            l2_policy,
+                                            self.inter,
+                                            12,
+                                            self.use_noalloc,
+                                            self.lut_entries,
+                                            self.sign_xor_mode,
+                                            self.tile_layout,
+                                            self.rate_s_bits_packed,
+                                        )
                         b3_bar_arrive(5, 192)
                         b3_bar_sync(6, 192)
                         rr = warp
@@ -5408,16 +5925,7 @@ class Bvt33WsFc2M128Kernel:
                                 else:
                                     b3_bar_arrive(4, 192)
                             k32 = k32 + Int32(1)
-                        if cutlass.const_expr(
-                            (
-                                str(self.sign_xor_mode) == "hyb_octant_dual2"
-                                or (
-                                    str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64")
-                                    and str(self.sign_xor_mode) == "pair_msb_swap"
-                                    and int(self.lut_entries) >= 4096
-                                )
-                            )
-                        ):
+                        if cutlass.const_expr(self.allow_dual2):
                             if rate_m == Int32(8) or rate_m == Int32(12):
                                 b3_bar_sync(5, 192)
                                 k32 = Int32(0)
@@ -5450,6 +5958,40 @@ class Bvt33WsFc2M128Kernel:
                                         else:
                                             b3_bar_arrive(4, 192)
                                     k32 = k32 + Int32(1)
+                            else:
+                                if cutlass.const_expr(self.allow_dual2_hi):
+                                    if rate_m == Int32(9) or rate_m == Int32(10):
+                                        b3_bar_sync(5, 192)
+                                        k32 = Int32(0)
+                                        while k32 < n_k32:
+                                            b_stg = k32 & Int32(1)
+                                            a_cur = k32 & Int32(3)
+                                            if b_stg == Int32(0):
+                                                b3_bar_sync(1, 192)
+                                            else:
+                                                b3_bar_sync(2, 192)
+                                            _p8k_fc2_cons_k32_8m(
+                                                acc,
+                                                s_a,
+                                                s_sfa,
+                                                s_b,
+                                                a_cur,
+                                                b_stg,
+                                                n8_base,
+                                                lane,
+                                                ld_r_loc,
+                                                ld_c_hi,
+                                                sfa_off,
+                                                8,
+                                                0,
+                                                124,
+                                            )
+                                            if k32 + Int32(2) < n_k32:
+                                                if b_stg == Int32(0):
+                                                    b3_bar_arrive(3, 192)
+                                                else:
+                                                    b3_bar_arrive(4, 192)
+                                            k32 = k32 + Int32(1)
                         b3_bar_sync(5, 192)
                         rs_base = Int64(w2_scales_ptr.toint()) + (
                             Int64(eid_m) * Int64(self.hidden)

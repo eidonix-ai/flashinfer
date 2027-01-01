@@ -56,6 +56,12 @@ class DecodeLayerQuery:
     swiglu_limit: float | None = None
     tile_layout: str = "hyb_n32k64"
     sign_xor_mode: str = "hash_msb_d2"
+    w1_sign_xor_mode: str | None = None
+    w2_sign_xor_mode: str | None = None
+    allow_dual2_w1: bool = False
+    allow_dual2_w2: bool = False
+    allow_dual2_hi_w1: bool = False
+    allow_dual2_hi_w2: bool = False
     lut_entries: int = 4096
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
@@ -168,7 +174,7 @@ def _parameters(query: DecodeLayerQuery, _device=None) -> dict[str, tuple[object
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=24,
+    query_schema_version=25,
     config_schema_version=23,
     query_fields=frozenset(DecodeLayerQuery.__dataclass_fields__),
     config_fields=frozenset(DecodeLayerConfig.__dataclass_fields__),

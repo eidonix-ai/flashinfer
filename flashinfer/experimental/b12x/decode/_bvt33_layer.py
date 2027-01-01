@@ -154,6 +154,7 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b33_hyb_octant_decode_u16,
     b33_ld_nc_v4_u32,
     b33_mma_4x_e4m3_sfb127,
+    b33_mma_4x_e4m3_sfb_u32,
     b33_st_shared_v4_u32,
     b33_ue8m0_to_f32,
     bvt33_dot_n32k64_h2x4_ni,
@@ -218,6 +219,7 @@ from ._args import (
     BVT33_ARG_W1_RATES,
     BVT33_ARG_W1_SCALES,
     BVT33_ARG_W2_CODES,
+    BVT33_ARG_W2_LUT_U16,
     BVT33_ARG_W2_OFFSETS,
     BVT33_ARG_W2_RATES,
     BVT33_ARG_W2_SCALES,
@@ -491,7 +493,152 @@ def _bvt33_unpack_n32k64_4pairs_ni(
 
 
 @cute.jit
-def _bvt33_n32k64_dec_1row_loop(
+def _bvt33_dual2_decode_meta(
+    rate: Int32,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
+):
+    """Map runtime rate id -> (r_hi, is_d2, r_lo, lo_off, lo_sfb, lo_scale, sb_bytes)."""
+    r_hi = rate
+    is_d2 = Int32(0)
+    r_lo = Int32(3)
+    lo_off = Int64(640)
+    lo_sfb = Uint32(125)
+    lo_scale = Float32(0.25)
+    sb_bytes = _p8k_sb_bytes_dyn(rate)
+    if rate == Int32(8):
+        r_hi = Int32(3)
+        is_d2 = Int32(1)
+        r_lo = Int32(3)
+        lo_off = Int64(640)
+        lo_sfb = Uint32(125)
+        lo_scale = Float32(0.25)
+    elif rate == Int32(12):
+        r_hi = Int32(3)
+        is_d2 = Int32(1)
+        r_lo = Int32(1)
+        lo_off = Int64(640)
+        lo_sfb = Uint32(125)
+        lo_scale = Float32(0.25)
+    if const_expr(allow_dual2_hi):
+        if rate == Int32(9):
+            r_hi = Int32(5)
+            is_d2 = Int32(1)
+            r_lo = Int32(3)
+            lo_off = Int64(768)
+            lo_sfb = Uint32(124)
+            lo_scale = Float32(0.125)
+        elif rate == Int32(10):
+            r_hi = Int32(5)
+            is_d2 = Int32(1)
+            r_lo = Int32(5)
+            lo_off = Int64(768)
+            lo_sfb = Uint32(124)
+            lo_scale = Float32(0.125)
+    return r_hi, is_d2, r_lo, lo_off, lo_sfb, lo_scale, sb_bytes
+
+
+@cute.jit
+def _bvt33_mma_4x_e4m3_opt(
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    d20: Float32,
+    d21: Float32,
+    d22: Float32,
+    d23: Float32,
+    d30: Float32,
+    d31: Float32,
+    d32: Float32,
+    d33: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
+    sfa: Uint32,
+    use_dyn_sfb: cutlass.Constexpr[bool],
+    sfb_dyn: Uint32,
+):
+    if const_expr(use_dyn_sfb):
+        return b33_mma_4x_e4m3_sfb_u32(
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+            a0,
+            a1,
+            a2,
+            a3,
+            b00,
+            b01,
+            b10,
+            b11,
+            b20,
+            b21,
+            b30,
+            b31,
+            sfa,
+            sfb_dyn,
+        )
+    return b33_mma_4x_e4m3_sfb127(
+        d00,
+        d01,
+        d02,
+        d03,
+        d10,
+        d11,
+        d12,
+        d13,
+        d20,
+        d21,
+        d22,
+        d23,
+        d30,
+        d31,
+        d32,
+        d33,
+        a0,
+        a1,
+        a2,
+        a3,
+        b00,
+        b01,
+        b10,
+        b11,
+        b20,
+        b21,
+        b30,
+        b31,
+        sfa,
+    )
+
+
+@cute.jit
+def _bvt33_n32k64_dec_1row_plane(
     base_n32: Int64,
     s_x_e4m3: Uint32,
     s_sf_u8: Uint32,
@@ -501,16 +648,15 @@ def _bvt33_n32k64_dec_1row_loop(
     k64_end: Int32,
     k64_step: Int32,
     lane: Int32,
-    rate: cutlass.Constexpr[int],
+    sb_bytes: Int64,
+    r_hi: cutlass.Constexpr[int],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
-    """1-row streamed Direct-Dot over ``[k64_start, k64_end)`` with 2-stage LDG pipelining & 2^-5 HFMA2."""
+    """Single-plane 1-row streamed Direct-Dot over ``[k64_start, k64_end)`` (returns 2^-5 unscaled acc)."""
     t4 = lane & Int32(3)
-    sb_bytes = Int64(N32K64_RATE_SB_BYTES[int(rate)])
-    r_hi = int(rate)
-    k_step_hi = N32K64_RATE_KSTEP[r_hi]
+    k_step_hi = N32K64_RATE_KSTEP[int(r_hi)]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
     l2_pol = Uint64(0)
     k32_base = k64_base << Int32(1)
@@ -1011,12 +1157,134 @@ def _bvt33_n32k64_dec_1row_loop(
             sab,
             acc3,
         )
-    return (
-        acc0 * Float32(32.0),
-        acc1 * Float32(32.0),
-        acc2 * Float32(32.0),
-        acc3 * Float32(32.0),
-    )
+    return acc0, acc1, acc2, acc3
+
+
+@cute.jit
+def _bvt33_n32k64_dec_1row_6way(
+    base_n32: Int64,
+    s_x_e4m3: Uint32,
+    s_sf_u8: Uint32,
+    s_lut: Uint32,
+    k64_base: Int32,
+    k64_start: Int32,
+    k64_end: Int32,
+    k64_step: Int32,
+    lane: Int32,
+    sb_bytes_dyn: Int64,
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+):
+    a0 = Float32(0.0)
+    a1 = Float32(0.0)
+    a2 = Float32(0.0)
+    a3 = Float32(0.0)
+    if rate == Int32(0):
+        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[0]),
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(1):
+        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[1]),
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(3):
+        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[3]),
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(5):
+        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[5]),
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(6):
+        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[6]),
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    else:
+        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_plane(
+            base_n32,
+            s_x_e4m3,
+            s_sf_u8,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[7]),
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    return a0, a1, a2, a3
 
 
 @cute.jit
@@ -1034,13 +1302,11 @@ def _bvt33_n32k64_dec_1row_dispatch(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
-    a0 = Float32(0.0)
-    a1 = Float32(0.0)
-    a2 = Float32(0.0)
-    a3 = Float32(0.0)
-    if rate == Int32(0):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
+    if const_expr(not allow_dual2):
+        s0, s1, s2, s3 = _bvt33_n32k64_dec_1row_6way(
             base_n32,
             s_x_e4m3,
             s_sf_u8,
@@ -1050,92 +1316,53 @@ def _bvt33_n32k64_dec_1row_dispatch(
             k64_end,
             k64_step,
             lane,
-            0,
+            Int64(0),
+            rate,
             lut_entries,
             sign_xor_mode,
             rate_s_bits_packed,
+            False,
         )
-    elif rate == Int32(1):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            1,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(3):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            3,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(5):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            5,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(6):
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            6,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
+        s32 = Float32(32.0)
+        return s0 * s32, s1 * s32, s2 * s32, s3 * s32
     else:
-        a0, a1, a2, a3 = _bvt33_n32k64_dec_1row_loop(
-            base_n32,
-            s_x_e4m3,
-            s_sf_u8,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            7,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
+        r_hi, is_d2, r_lo, lo_off, _, lo_scale, sb_bytes = _bvt33_dual2_decode_meta(
+            rate, allow_dual2_hi
         )
-    return a0, a1, a2, a3
+        a0 = Float32(0.0)
+        a1 = Float32(0.0)
+        a2 = Float32(0.0)
+        a3 = Float32(0.0)
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            p_base = base_n32 if plane == Int32(0) else (base_n32 + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sc = Float32(32.0) if plane == Int32(0) else (lo_scale * Float32(32.0))
+            t0, t1, t2, t3 = _bvt33_n32k64_dec_1row_6way(
+                p_base,
+                s_x_e4m3,
+                s_sf_u8,
+                p_lut,
+                k64_base,
+                k64_start,
+                k64_end,
+                k64_step,
+                lane,
+                sb_bytes,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+            )
+            a0 = b33_fma_f32(t0, p_sc, a0)
+            a1 = b33_fma_f32(t1, p_sc, a1)
+            a2 = b33_fma_f32(t2, p_sc, a2)
+            a3 = b33_fma_f32(t3, p_sc, a3)
+            plane = plane + Int32(1)
+        return a0, a1, a2, a3
 
 
 @cute.jit
@@ -1198,7 +1425,7 @@ def _bvt33_n32k64_dec_2row_step(
 
 
 @cute.jit
-def _bvt33_n32k64_dec_2row_loop(
+def _bvt33_n32k64_dec_2row_plane(
     base_n32: Int64,
     s_x0: Uint32,
     s_x1: Uint32,
@@ -1210,16 +1437,15 @@ def _bvt33_n32k64_dec_2row_loop(
     k64_end: Int32,
     k64_step: Int32,
     lane: Int32,
-    rate: cutlass.Constexpr[int],
+    sb_bytes: Int64,
+    r_hi: cutlass.Constexpr[int],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
-    """Dual-Row Direct-Dot (g_cnt == 2): 2.0x weight BW & LUT unpack reuse with 2-stage LDG pipelining."""
+    """Single-plane Dual-Row Direct-Dot (g_cnt == 2): returns 2^-5 unscaled accumulators."""
     t4 = lane & Int32(3)
-    sb_bytes = Int64(N32K64_RATE_SB_BYTES[int(rate)])
-    r_hi = int(rate)
-    k_step_hi = N32K64_RATE_KSTEP[r_hi]
+    k_step_hi = N32K64_RATE_KSTEP[int(r_hi)]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
     l2_pol = Uint64(0)
     k32_base = k64_base << Int32(1)
@@ -1389,17 +1615,152 @@ def _bvt33_n32k64_dec_2row_loop(
             sign_xor_mode,
             rate_s_bits_packed,
         )
-    s32 = Float32(32.0)
-    return (
-        a0 * s32,
-        a1 * s32,
-        a2 * s32,
-        a3 * s32,
-        b0 * s32,
-        b1 * s32,
-        b2 * s32,
-        b3 * s32,
-    )
+    return a0, a1, a2, a3, b0, b1, b2, b3
+
+
+@cute.jit
+def _bvt33_n32k64_dec_2row_6way(
+    base_n32: Int64,
+    s_x0: Uint32,
+    s_x1: Uint32,
+    s_sf0: Uint32,
+    s_sf1: Uint32,
+    s_lut: Uint32,
+    k64_base: Int32,
+    k64_start: Int32,
+    k64_end: Int32,
+    k64_step: Int32,
+    lane: Int32,
+    sb_bytes_dyn: Int64,
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+):
+    a0 = Float32(0.0)
+    a1 = Float32(0.0)
+    a2 = Float32(0.0)
+    a3 = Float32(0.0)
+    b0 = Float32(0.0)
+    b1 = Float32(0.0)
+    b2 = Float32(0.0)
+    b3 = Float32(0.0)
+    if rate == Int32(0):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[0]),
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(1):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[1]),
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(3):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[3]),
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(5):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[5]),
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    elif rate == Int32(6):
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[6]),
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    else:
+        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_plane(
+            base_n32,
+            s_x0,
+            s_x1,
+            s_sf0,
+            s_sf1,
+            s_lut,
+            k64_base,
+            k64_start,
+            k64_end,
+            k64_step,
+            lane,
+            sb_bytes_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[7]),
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+        )
+    return a0, a1, a2, a3, b0, b1, b2, b3
 
 
 @cute.jit
@@ -1419,17 +1780,11 @@ def _bvt33_n32k64_dec_2row_dispatch(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
-    a0 = Float32(0.0)
-    a1 = Float32(0.0)
-    a2 = Float32(0.0)
-    a3 = Float32(0.0)
-    b0 = Float32(0.0)
-    b1 = Float32(0.0)
-    b2 = Float32(0.0)
-    b3 = Float32(0.0)
-    if rate == Int32(0):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
+    if const_expr(not allow_dual2):
+        sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3 = _bvt33_n32k64_dec_2row_6way(
             base_n32,
             s_x0,
             s_x1,
@@ -1441,102 +1796,72 @@ def _bvt33_n32k64_dec_2row_dispatch(
             k64_end,
             k64_step,
             lane,
-            0,
+            Int64(0),
+            rate,
             lut_entries,
             sign_xor_mode,
             rate_s_bits_packed,
+            False,
         )
-    elif rate == Int32(1):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            1,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(3):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            3,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(5):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            5,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
-        )
-    elif rate == Int32(6):
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            6,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
+        s32 = Float32(32.0)
+        return (
+            sa0 * s32,
+            sa1 * s32,
+            sa2 * s32,
+            sa3 * s32,
+            sb0 * s32,
+            sb1 * s32,
+            sb2 * s32,
+            sb3 * s32,
         )
     else:
-        a0, a1, a2, a3, b0, b1, b2, b3 = _bvt33_n32k64_dec_2row_loop(
-            base_n32,
-            s_x0,
-            s_x1,
-            s_sf0,
-            s_sf1,
-            s_lut,
-            k64_base,
-            k64_start,
-            k64_end,
-            k64_step,
-            lane,
-            7,
-            lut_entries,
-            sign_xor_mode,
-            rate_s_bits_packed,
+        r_hi, is_d2, r_lo, lo_off, _, lo_scale, sb_bytes = _bvt33_dual2_decode_meta(
+            rate, allow_dual2_hi
         )
-    return a0, a1, a2, a3, b0, b1, b2, b3
+        a0 = Float32(0.0)
+        a1 = Float32(0.0)
+        a2 = Float32(0.0)
+        a3 = Float32(0.0)
+        b0 = Float32(0.0)
+        b1 = Float32(0.0)
+        b2 = Float32(0.0)
+        b3 = Float32(0.0)
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            p_base = base_n32 if plane == Int32(0) else (base_n32 + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sc = Float32(32.0) if plane == Int32(0) else (lo_scale * Float32(32.0))
+            ta0, ta1, ta2, ta3, tb0, tb1, tb2, tb3 = _bvt33_n32k64_dec_2row_6way(
+                p_base,
+                s_x0,
+                s_x1,
+                s_sf0,
+                s_sf1,
+                p_lut,
+                k64_base,
+                k64_start,
+                k64_end,
+                k64_step,
+                lane,
+                sb_bytes,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+            )
+            a0 = b33_fma_f32(ta0, p_sc, a0)
+            a1 = b33_fma_f32(ta1, p_sc, a1)
+            a2 = b33_fma_f32(ta2, p_sc, a2)
+            a3 = b33_fma_f32(ta3, p_sc, a3)
+            b0 = b33_fma_f32(tb0, p_sc, b0)
+            b1 = b33_fma_f32(tb1, p_sc, b1)
+            b2 = b33_fma_f32(tb2, p_sc, b2)
+            b3 = b33_fma_f32(tb3, p_sc, b3)
+            plane = plane + Int32(1)
+        return a0, a1, a2, a3, b0, b1, b2, b3
 
 
 @cute.jit
@@ -1708,11 +2033,16 @@ def _bvt33_fc1_4w_qmma_kloop(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool] = False,
+    sb64_dyn: Int64 = Int64(0),
+    sfb_dyn: Uint32 = Uint32(127),
 ):
     """4-warp Gate||Up QMMA K-loop with k128+1 cross-iteration prefetch and tail-64 guard."""
     n_k64 = hidden // 64
     n_n32_inter = inter // 32
-    sb64 = Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    sb64 = (
+        sb64_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    )
     r_hi = int(rate)
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
@@ -1802,7 +2132,7 @@ def _bvt33_fc1_4w_qmma_kloop(
             b30, b31 = bvt33_unpack_n32k64_qmma_ni(
                 slg_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt33_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -1832,6 +2162,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
@@ -1848,7 +2180,7 @@ def _bvt33_fc1_4w_qmma_kloop(
             b30, b31 = bvt33_unpack_n32k64_qmma_ni(
                 slu_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt33_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -1878,6 +2210,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
@@ -1931,7 +2265,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt33_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -1961,6 +2295,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa1,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
@@ -2013,7 +2349,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt33_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -2043,6 +2379,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa1,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
@@ -2114,7 +2452,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt33_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -2144,6 +2482,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa2,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
@@ -2188,7 +2528,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt33_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -2218,6 +2558,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa2,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
@@ -2271,7 +2613,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_g = b33_mma_4x_e4m3_sfb127(
+            out_g = _bvt33_mma_4x_e4m3_opt(
                 g_acc[0],
                 g_acc[1],
                 g_acc[2],
@@ -2301,6 +2643,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa3,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
@@ -2356,7 +2700,7 @@ def _bvt33_fc1_4w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_u = b33_mma_4x_e4m3_sfb127(
+            out_u = _bvt33_mma_4x_e4m3_opt(
                 u_acc[0],
                 u_acc[1],
                 u_acc[2],
@@ -2386,6 +2730,8 @@ def _bvt33_fc1_4w_qmma_kloop(
                 b30,
                 b31,
                 sfa3,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 u_acc[ii] = out_u[ii]
@@ -2416,11 +2762,16 @@ def _bvt33_fc1_8w_qmma_kloop(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool] = False,
+    sb64_dyn: Int64 = Int64(0),
+    sfb_dyn: Uint32 = Uint32(127),
 ):
     """8-warp QMMA K-loop (Warps 0..3 = Gate, Warps 4..7 = Up) with k128+1 weight prefetch."""
     n_k128 = hidden // 128
     n_k64 = hidden // 64
-    sb64 = Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    sb64 = (
+        sb64_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    )
     r_hi = int(rate)
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
@@ -2491,7 +2842,7 @@ def _bvt33_fc1_8w_qmma_kloop(
             b30, b31 = bvt33_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt33_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2521,6 +2872,8 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
@@ -2572,7 +2925,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt33_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2602,6 +2955,8 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4 >> Uint32(8),
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
@@ -2634,7 +2989,7 @@ def _bvt33_fc1_8w_qmma_kloop(
             b30, b31 = bvt33_unpack_n32k64_qmma_ni(
                 sl1_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt33_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2664,6 +3019,8 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4 >> Uint32(16),
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
@@ -2727,7 +3084,7 @@ def _bvt33_fc1_8w_qmma_kloop(
                 sign_xor_mode,
                 rate_s_bits_packed,
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt33_mma_4x_e4m3_opt(
                 acc[0],
                 acc[1],
                 acc[2],
@@ -2757,6 +3114,8 @@ def _bvt33_fc1_8w_qmma_kloop(
                 b30,
                 b31,
                 sfa4 >> Uint32(24),
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
@@ -2790,12 +3149,17 @@ def _bvt33_fc2_qmma_kloop(
     sign_xor_mode: cutlass.Constexpr[str],
     rate_s_bits_packed: cutlass.Constexpr[int],
     n_threads: cutlass.Constexpr[int] = 128,
+    use_dyn_sb: cutlass.Constexpr[bool] = False,
+    sb64_dyn: Int64 = Int64(0),
+    sfb_dyn: Uint32 = Uint32(127),
 ):
     """4W (N64/N128) & 8W (N256) FC2 QMMA K-loop with k128+1 prefetch & TP=4 tail-64 guard."""
     n_k128 = (int(inter) + 127) // 128
     n_k64 = int(inter) // 64
     exact_k128 = (int(inter) % 128) == 0
-    sb64 = Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    sb64 = (
+        sb64_dyn if const_expr(use_dyn_sb) else Int64(N32K64_RATE_SB_BYTES[int(rate)])
+    )
     r_hi = int(rate)
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
@@ -2871,7 +3235,7 @@ def _bvt33_fc2_qmma_kloop(
             b30, b31 = bvt33_unpack_n32k64_qmma_ni(
                 sl0_a, s_lut, 3, r_hi, 0, lut_entries, sign_xor_mode, rate_s_bits_packed
             )
-            out_d = b33_mma_4x_e4m3_sfb127(
+            out_d = _bvt33_mma_4x_e4m3_opt(
                 d_acc[0],
                 d_acc[1],
                 d_acc[2],
@@ -2901,6 +3265,8 @@ def _bvt33_fc2_qmma_kloop(
                 b30,
                 b31,
                 sfa4,
+                use_dyn_sb,
+                sfb_dyn,
             )
             for ii in cutlass.range_constexpr(16):
                 d_acc[ii] = out_d[ii]
@@ -2963,7 +3329,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt33_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -2993,6 +3359,8 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(8),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
@@ -3054,7 +3422,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt33_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -3084,6 +3452,8 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(16),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
@@ -3147,7 +3517,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt33_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -3177,6 +3547,8 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(24),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
@@ -3229,7 +3601,7 @@ def _bvt33_fc2_qmma_kloop(
                     sign_xor_mode,
                     rate_s_bits_packed,
                 )
-                out_d = b33_mma_4x_e4m3_sfb127(
+                out_d = _bvt33_mma_4x_e4m3_opt(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -3259,6 +3631,8 @@ def _bvt33_fc2_qmma_kloop(
                     b30,
                     b31,
                     sfa4 >> Uint32(8),
+                    use_dyn_sb,
+                    sfb_dyn,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
@@ -3332,7 +3706,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    out_d = b33_mma_4x_e4m3_sfb127(
+                    out_d = _bvt33_mma_4x_e4m3_opt(
                         d_acc[0],
                         d_acc[1],
                         d_acc[2],
@@ -3362,6 +3736,8 @@ def _bvt33_fc2_qmma_kloop(
                         b30,
                         b31,
                         sfa4 >> Uint32(16),
+                        use_dyn_sb,
+                        sfb_dyn,
                     )
                     for ii in cutlass.range_constexpr(16):
                         d_acc[ii] = out_d[ii]
@@ -3413,7 +3789,7 @@ def _bvt33_fc2_qmma_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed,
                     )
-                    out_d = b33_mma_4x_e4m3_sfb127(
+                    out_d = _bvt33_mma_4x_e4m3_opt(
                         d_acc[0],
                         d_acc[1],
                         d_acc[2],
@@ -3443,11 +3819,1005 @@ def _bvt33_fc2_qmma_kloop(
                         b30,
                         b31,
                         sfa4 >> Uint32(24),
+                        use_dyn_sb,
+                        sfb_dyn,
                     )
                     for ii in cutlass.range_constexpr(16):
                         d_acc[ii] = out_d[ii]
         stg = nxt
         k128 = k128 + Int32(1)
+
+
+@cute.jit
+def _bvt33_fc1_4w_qmma_6way(
+    g_acc,
+    u_acc,
+    w1_base_e: Int64,
+    n32_g: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    k128_b: Int32,
+    k128_e: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    inter: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+    sb64_dyn: Int64,
+    sfb_dyn: Uint32,
+):
+    if rate == Int32(0):
+        _bvt33_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(1):
+        _bvt33_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(3):
+        _bvt33_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(5):
+        _bvt33_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(6):
+        _bvt33_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    else:
+        _bvt33_fc1_4w_qmma_kloop(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+
+
+@cute.jit
+def _bvt33_fc1_4w_qmma_dispatch(
+    g_acc,
+    u_acc,
+    w1_base_e: Int64,
+    n32_g: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    k128_b: Int32,
+    k128_e: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    inter: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool],
+    allow_dual2_hi: cutlass.Constexpr[bool],
+):
+    if const_expr(not allow_dual2):
+        _bvt33_m16_stage_a_tok(
+            s_a,
+            s_sfa,
+            s_tok,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            Int32(0),
+            k128_b,
+            hidden,
+            128,
+        )
+        _bvt33_fc1_4w_qmma_6way(
+            g_acc,
+            u_acc,
+            w1_base_e,
+            n32_g,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            k128_b,
+            k128_e,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            inter,
+            rate,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            False,
+            Int64(0),
+            Uint32(127),
+        )
+    else:
+        r_hi, is_d2, r_lo, lo_off, lo_sfb, _, sb_bytes = _bvt33_dual2_decode_meta(
+            rate, allow_dual2_hi
+        )
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            if plane > Int32(0):
+                cute.arch.sync_threads()
+            _bvt33_m16_stage_a_tok(
+                s_a,
+                s_sfa,
+                s_tok,
+                packed_a_i64,
+                scale_flat_i64,
+                tid,
+                Int32(0),
+                k128_b,
+                hidden,
+                128,
+            )
+            p_base = w1_base_e if plane == Int32(0) else (w1_base_e + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sfb = Uint32(127) if plane == Int32(0) else lo_sfb
+            _bvt33_fc1_4w_qmma_6way(
+                g_acc,
+                u_acc,
+                p_base,
+                n32_g,
+                s_a,
+                s_sfa,
+                s_tok,
+                p_lut,
+                packed_a_i64,
+                scale_flat_i64,
+                k128_b,
+                k128_e,
+                tid,
+                lane,
+                ld_r,
+                ld_c_hi,
+                ld_swz,
+                sfa_row_lane,
+                hidden,
+                inter,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+                sb_bytes,
+                p_sfb,
+            )
+            plane = plane + Int32(1)
+
+
+@cute.jit
+def _bvt33_fc1_8w_qmma_6way(
+    acc,
+    w1_base_e: Int64,
+    n32_0: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    n_n32_max: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+    sb64_dyn: Int64,
+    sfb_dyn: Uint32,
+):
+    if rate == Int32(0):
+        _bvt33_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(1):
+        _bvt33_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(3):
+        _bvt33_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(5):
+        _bvt33_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(6):
+        _bvt33_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    else:
+        _bvt33_fc1_8w_qmma_kloop(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+
+
+@cute.jit
+def _bvt33_fc1_8w_qmma_dispatch(
+    acc,
+    w1_base_e: Int64,
+    n32_0: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_tok: Uint32,
+    s_lut: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    hidden: cutlass.Constexpr[int],
+    n_n32_max: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool],
+    allow_dual2_hi: cutlass.Constexpr[bool],
+):
+    if const_expr(not allow_dual2):
+        _bvt33_m16_stage_a_tok(
+            s_a,
+            s_sfa,
+            s_tok,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            Int32(0),
+            Int32(0),
+            hidden,
+            256,
+        )
+        _bvt33_fc1_8w_qmma_6way(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            s_tok,
+            s_lut,
+            packed_a_i64,
+            scale_flat_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            hidden,
+            n_n32_max,
+            rate,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            False,
+            Int64(0),
+            Uint32(127),
+        )
+    else:
+        r_hi, is_d2, r_lo, lo_off, lo_sfb, _, sb_bytes = _bvt33_dual2_decode_meta(
+            rate, allow_dual2_hi
+        )
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            if plane > Int32(0):
+                cute.arch.sync_threads()
+            _bvt33_m16_stage_a_tok(
+                s_a,
+                s_sfa,
+                s_tok,
+                packed_a_i64,
+                scale_flat_i64,
+                tid,
+                Int32(0),
+                Int32(0),
+                hidden,
+                256,
+            )
+            p_base = w1_base_e if plane == Int32(0) else (w1_base_e + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sfb = Uint32(127) if plane == Int32(0) else lo_sfb
+            _bvt33_fc1_8w_qmma_6way(
+                acc,
+                p_base,
+                n32_0,
+                s_a,
+                s_sfa,
+                s_tok,
+                p_lut,
+                packed_a_i64,
+                scale_flat_i64,
+                tid,
+                lane,
+                ld_r,
+                ld_c_hi,
+                ld_swz,
+                sfa_row_lane,
+                hidden,
+                n_n32_max,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                True,
+                sb_bytes,
+                p_sfb,
+            )
+            plane = plane + Int32(1)
+
+
+@cute.jit
+def _bvt33_fc2_qmma_6way(
+    d_acc,
+    w2_base_e: Int64,
+    n32_w2: Int32,
+    active_warp: cutlass.Boolean,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_pair: Uint32,
+    s_lut: Uint32,
+    inter_a_i64: Int64,
+    inter_sf_i64: Int64,
+    g_cnt: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    inter: cutlass.Constexpr[int],
+    inter_pad: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    n_threads: cutlass.Constexpr[int],
+    use_dyn_sb: cutlass.Constexpr[bool],
+    sb64_dyn: Int64,
+    sfb_dyn: Uint32,
+):
+    if rate == Int32(0):
+        _bvt33_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            0,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(1):
+        _bvt33_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            1,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(3):
+        _bvt33_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            3,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(5):
+        _bvt33_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            5,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    elif rate == Int32(6):
+        _bvt33_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            6,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+    else:
+        _bvt33_fc2_qmma_kloop(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            7,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            use_dyn_sb,
+            sb64_dyn,
+            sfb_dyn,
+        )
+
+
+@cute.jit
+def _bvt33_fc2_qmma_dispatch(
+    d_acc,
+    w2_base_e: Int64,
+    n32_w2: Int32,
+    active_warp: cutlass.Boolean,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_pair: Uint32,
+    s_lut: Uint32,
+    inter_a_i64: Int64,
+    inter_sf_i64: Int64,
+    g_cnt: Int32,
+    tid: Int32,
+    lane: Int32,
+    ld_r: Int32,
+    ld_c_hi: Int32,
+    ld_swz: Int32,
+    sfa_row_lane: Int32,
+    inter: cutlass.Constexpr[int],
+    inter_pad: cutlass.Constexpr[int],
+    rate: Int32,
+    lut_entries: cutlass.Constexpr[int],
+    sign_xor_mode: cutlass.Constexpr[str],
+    rate_s_bits_packed: cutlass.Constexpr[int],
+    n_threads: cutlass.Constexpr[int],
+    allow_dual2: cutlass.Constexpr[bool],
+    allow_dual2_hi: cutlass.Constexpr[bool],
+):
+    if const_expr(not allow_dual2):
+        _bvt33_m16_stage_a_inter(
+            s_a,
+            s_sfa,
+            s_pair,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            Int32(0),
+            Int32(0),
+            inter_pad,
+            n_threads,
+        )
+        _bvt33_fc2_qmma_6way(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            active_warp,
+            s_a,
+            s_sfa,
+            s_pair,
+            s_lut,
+            inter_a_i64,
+            inter_sf_i64,
+            g_cnt,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            inter,
+            inter_pad,
+            rate,
+            lut_entries,
+            sign_xor_mode,
+            rate_s_bits_packed,
+            n_threads,
+            False,
+            Int64(0),
+            Uint32(127),
+        )
+    else:
+        r_hi, is_d2, r_lo, lo_off, lo_sfb, _, sb_bytes = _bvt33_dual2_decode_meta(
+            rate, allow_dual2_hi
+        )
+        n_planes = Int32(2) if is_d2 != Int32(0) else Int32(1)
+        plane = Int32(0)
+        while plane < n_planes:
+            if plane > Int32(0):
+                cute.arch.sync_threads()
+            _bvt33_m16_stage_a_inter(
+                s_a,
+                s_sfa,
+                s_pair,
+                inter_a_i64,
+                inter_sf_i64,
+                g_cnt,
+                tid,
+                Int32(0),
+                Int32(0),
+                inter_pad,
+                n_threads,
+            )
+            p_base = w2_base_e if plane == Int32(0) else (w2_base_e + lo_off)
+            p_lut = s_lut if plane == Int32(0) else (s_lut + Uint32(lut_entries))
+            p_rate = r_hi if plane == Int32(0) else r_lo
+            p_sfb = Uint32(127) if plane == Int32(0) else lo_sfb
+            _bvt33_fc2_qmma_6way(
+                d_acc,
+                p_base,
+                n32_w2,
+                active_warp,
+                s_a,
+                s_sfa,
+                s_pair,
+                p_lut,
+                inter_a_i64,
+                inter_sf_i64,
+                g_cnt,
+                tid,
+                lane,
+                ld_r,
+                ld_c_hi,
+                ld_swz,
+                sfa_row_lane,
+                inter,
+                inter_pad,
+                p_rate,
+                lut_entries,
+                sign_xor_mode,
+                rate_s_bits_packed,
+                n_threads,
+                True,
+                sb_bytes,
+                p_sfb,
+            )
+            plane = plane + Int32(1)
 
 
 @cute.jit
@@ -3958,6 +5328,12 @@ class Bvt33DecodeLayerKernel:
         max_tokens: int = 16,
         tile_layout: str = "hyb_n32k64",
         sign_xor_mode: str = "hash_msb_d2",
+        w1_sign_xor_mode: str | None = None,
+        w2_sign_xor_mode: str | None = None,
+        allow_dual2_w1: bool = False,
+        allow_dual2_w2: bool = False,
+        allow_dual2_hi_w1: bool = False,
+        allow_dual2_hi_w2: bool = False,
         lut_entries: int = 4096,
         apply_h128_in: bool = True,
         apply_h128_mid: bool = True,
@@ -4006,6 +5382,36 @@ class Bvt33DecodeLayerKernel:
             raise ValueError(
                 f"Bvt33DecodeLayerKernel requires sign_xor_mode in {sorted(_BVT33_HYB_SIGN_XOR_MODES)}, "
                 f"got {sign_xor_mode!r}"
+            )
+        eff_w1_xor = str(
+            sign_xor_mode if w1_sign_xor_mode is None else w1_sign_xor_mode
+        )
+        eff_w2_xor = str(
+            sign_xor_mode if w2_sign_xor_mode is None else w2_sign_xor_mode
+        )
+        if eff_w1_xor not in _BVT33_HYB_SIGN_XOR_MODES:
+            raise ValueError(
+                f"Bvt33DecodeLayerKernel requires w1_sign_xor_mode in {sorted(_BVT33_HYB_SIGN_XOR_MODES)}, "
+                f"got {eff_w1_xor!r}"
+            )
+        if eff_w2_xor not in _BVT33_HYB_SIGN_XOR_MODES:
+            raise ValueError(
+                f"Bvt33DecodeLayerKernel requires w2_sign_xor_mode in {sorted(_BVT33_HYB_SIGN_XOR_MODES)}, "
+                f"got {eff_w2_xor!r}"
+            )
+        eff_d2_hi_w1 = bool(allow_dual2_hi_w1)
+        eff_d2_w1 = bool(allow_dual2_w1 or eff_d2_hi_w1)
+        eff_d2_hi_w2 = bool(allow_dual2_hi_w2)
+        eff_d2_w2 = bool(allow_dual2_w2 or eff_d2_hi_w2)
+        if eff_d2_w1 and eff_w1_xor != "pair_msb_swap":
+            raise ValueError(
+                f"Bvt33DecodeLayerKernel allow_dual2_w1=True requires w1_sign_xor_mode='pair_msb_swap', "
+                f"got {eff_w1_xor!r}"
+            )
+        if eff_d2_w2 and eff_w2_xor != "pair_msb_swap":
+            raise ValueError(
+                f"Bvt33DecodeLayerKernel allow_dual2_w2=True requires w2_sign_xor_mode='pair_msb_swap', "
+                f"got {eff_w2_xor!r}"
             )
         if int(lut_entries) != 4096:
             raise ValueError(
@@ -4078,6 +5484,12 @@ class Bvt33DecodeLayerKernel:
         self.max_tokens = int(max_tokens)
         self.tile_layout = str(tile_layout)
         self.sign_xor_mode = str(sign_xor_mode)
+        self.w1_sign_xor_mode = eff_w1_xor
+        self.w2_sign_xor_mode = eff_w2_xor
+        self.allow_dual2_w1 = eff_d2_w1
+        self.allow_dual2_w2 = eff_d2_w2
+        self.allow_dual2_hi_w1 = eff_d2_hi_w1
+        self.allow_dual2_hi_w2 = eff_d2_hi_w2
         self.lut_entries = int(lut_entries)
         self.apply_h128_in = bool(apply_h128_in)
         self.apply_h128_mid = bool(apply_h128_mid)
@@ -4383,8 +5795,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w1_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w1,
+                    self.allow_dual2_hi_w1,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -4565,8 +5979,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w1_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w1,
+                    self.allow_dual2_hi_w1,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -4707,181 +6123,35 @@ class Bvt33DecodeLayerKernel:
                 g_acc[ii] = Float32(0.0)
                 u_acc[ii] = Float32(0.0)
             if k128_b < k128_e:
-                _bvt33_m16_stage_a_tok(
+                n32_g = nt128 * Int32(4) + warp
+                _bvt33_fc1_4w_qmma_dispatch(
+                    g_acc,
+                    u_acc,
+                    w1_base_e,
+                    n32_g,
                     s_a,
                     s_sfa,
                     Uint32(tok_ids_smem),
+                    s_lut,
                     a_i64,
                     sf_i64,
-                    tid,
-                    Int32(0),
                     k128_b,
+                    k128_e,
+                    tid,
+                    lane,
+                    ld_r,
+                    ld_c_hi,
+                    ld_swz,
+                    sfa_row_lane,
                     self.hidden_size,
-                    128,
+                    self.inter_local,
+                    rate,
+                    self.lut_entries,
+                    self.w1_sign_xor_mode,
+                    self.rate_s_bits_packed,
+                    self.allow_dual2_w1,
+                    self.allow_dual2_hi_w1,
                 )
-                n32_g = nt128 * Int32(4) + warp
-                if rate == Int32(0):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        0,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(1):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        1,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(3):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        3,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(5):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        5,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                elif rate == Int32(6):
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        6,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
-                else:
-                    _bvt33_fc1_4w_qmma_kloop(
-                        g_acc,
-                        u_acc,
-                        w1_base_e,
-                        n32_g,
-                        s_a,
-                        s_sfa,
-                        Uint32(tok_ids_smem),
-                        s_lut,
-                        a_i64,
-                        sf_i64,
-                        k128_b,
-                        k128_e,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.hidden_size,
-                        self.inter_local,
-                        7,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                    )
             cute.arch.sync_threads()
 
             g_id = lane >> Int32(2)
@@ -5156,18 +6426,6 @@ class Bvt33DecodeLayerKernel:
         acc = cute.make_rmem_tensor((16,), Float32)
         for ii in cutlass.range_constexpr(16):
             acc[ii] = Float32(0.0)
-        _bvt33_m16_stage_a_tok(
-            s_a,
-            s_sfa,
-            Uint32(tok_ids_smem),
-            a_i64,
-            sf_i64,
-            tid,
-            Int32(0),
-            Int32(0),
-            self.hidden_size,
-            256,
-        )
         n_n32_inter = self.inter_local // 32
         n32_g = nt128 * Int32(4) + w_loc
         n32_0 = (Int32(n_n32_inter) + n32_g) if is_up != Int32(0) else n32_g
@@ -5176,150 +6434,31 @@ class Bvt33DecodeLayerKernel:
             if n32_g >= Int32(n_n32_inter):
                 n32_0 = Int32(2 * n_n32_inter)
 
-        if rate == Int32(0):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                0,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(1):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                1,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(3):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                3,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(5):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                5,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        elif rate == Int32(6):
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                6,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
-        else:
-            _bvt33_fc1_8w_qmma_kloop(
-                acc,
-                w1_base_e,
-                n32_0,
-                s_a,
-                s_sfa,
-                Uint32(tok_ids_smem),
-                s_lut,
-                a_i64,
-                sf_i64,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.hidden_size,
-                n32_max,
-                7,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-            )
+        _bvt33_fc1_8w_qmma_dispatch(
+            acc,
+            w1_base_e,
+            n32_0,
+            s_a,
+            s_sfa,
+            Uint32(tok_ids_smem),
+            s_lut,
+            a_i64,
+            sf_i64,
+            tid,
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            self.hidden_size,
+            n32_max,
+            rate,
+            self.lut_entries,
+            self.w1_sign_xor_mode,
+            self.rate_s_bits_packed,
+            self.allow_dual2_w1,
+            self.allow_dual2_hi_w1,
+        )
         cute.arch.sync_threads()
 
         # Bank-conflict-free FP32 Gate[16,128] ([0..8192)) + Up[16,128] ([8192..16384)) -> FP32 SwiGLU!
@@ -5505,8 +6644,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w2_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w2,
+                    self.allow_dual2_hi_w2,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -5674,8 +6815,10 @@ class Bvt33DecodeLayerKernel:
                     lane,
                     rate,
                     self.lut_entries,
-                    self.sign_xor_mode,
+                    self.w2_sign_xor_mode,
                     self.rate_s_bits_packed,
+                    self.allow_dual2_w2,
+                    self.allow_dual2_hi_w2,
                 )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -5828,187 +6971,40 @@ class Bvt33DecodeLayerKernel:
                 d_acc = cute.make_rmem_tensor((16,), Float32)
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = Float32(0.0)
-                _bvt33_m16_stage_a_inter(
-                    s_a,
-                    s_sfa,
-                    Uint32(pair_ids_smem),
-                    ia_i64,
-                    isf_i64,
-                    g_cnt,
-                    tid,
-                    Int32(0),
-                    Int32(0),
-                    self.inter_pad,
-                    128,
-                )
                 n32_w2 = (
                     tile_t * Int32(8)
                     + (sub_eff * Int32(2) if is_n64 else sub_eff * Int32(4))
                     + warp
                 )
                 act_w = (warp < Int32(2)) if is_n64 else cutlass.Boolean(True)
-                if rate == Int32(0):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        0,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(1):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        1,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(3):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        3,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(5):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        5,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                elif rate == Int32(6):
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        6,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
-                else:
-                    _bvt33_fc2_qmma_kloop(
-                        d_acc,
-                        w2_base_e,
-                        n32_w2,
-                        act_w,
-                        s_a,
-                        s_sfa,
-                        Uint32(pair_ids_smem),
-                        s_lut,
-                        ia_i64,
-                        isf_i64,
-                        g_cnt,
-                        tid,
-                        lane,
-                        ld_r,
-                        ld_c_hi,
-                        ld_swz,
-                        sfa_row_lane,
-                        self.inter_local,
-                        self.inter_pad,
-                        7,
-                        self.lut_entries,
-                        self.sign_xor_mode,
-                        self.rate_s_bits_packed,
-                        128,
-                    )
+                _bvt33_fc2_qmma_dispatch(
+                    d_acc,
+                    w2_base_e,
+                    n32_w2,
+                    act_w,
+                    s_a,
+                    s_sfa,
+                    Uint32(pair_ids_smem),
+                    s_lut,
+                    ia_i64,
+                    isf_i64,
+                    g_cnt,
+                    tid,
+                    lane,
+                    ld_r,
+                    ld_c_hi,
+                    ld_swz,
+                    sfa_row_lane,
+                    self.inter_local,
+                    self.inter_pad,
+                    rate,
+                    self.lut_entries,
+                    self.w2_sign_xor_mode,
+                    self.rate_s_bits_packed,
+                    128,
+                    self.allow_dual2_w2,
+                    self.allow_dual2_hi_w2,
+                )
                 cute.arch.sync_threads()
 
                 g_id = lane >> Int32(2)
@@ -6100,183 +7096,36 @@ class Bvt33DecodeLayerKernel:
         d_acc = cute.make_rmem_tensor((16,), Float32)
         for ii in cutlass.range_constexpr(16):
             d_acc[ii] = Float32(0.0)
-        _bvt33_m16_stage_a_inter(
+        n32_w2 = tile_t * Int32(8) + warp
+        act_w = cutlass.Boolean(True)
+        _bvt33_fc2_qmma_dispatch(
+            d_acc,
+            w2_base_e,
+            n32_w2,
+            act_w,
             s_a,
             s_sfa,
             Uint32(pair_ids_smem),
+            s_lut,
             ia_i64,
             isf_i64,
             g_cnt,
             tid,
-            Int32(0),
-            Int32(0),
+            lane,
+            ld_r,
+            ld_c_hi,
+            ld_swz,
+            sfa_row_lane,
+            self.inter_local,
             self.inter_pad,
+            rate,
+            self.lut_entries,
+            self.w2_sign_xor_mode,
+            self.rate_s_bits_packed,
             256,
+            self.allow_dual2_w2,
+            self.allow_dual2_hi_w2,
         )
-        n32_w2 = tile_t * Int32(8) + warp
-        act_w = cutlass.Boolean(True)
-        if rate == Int32(0):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                0,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(1):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                1,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(3):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                3,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(5):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                5,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        elif rate == Int32(6):
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                6,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
-        else:
-            _bvt33_fc2_qmma_kloop(
-                d_acc,
-                w2_base_e,
-                n32_w2,
-                act_w,
-                s_a,
-                s_sfa,
-                Uint32(pair_ids_smem),
-                s_lut,
-                ia_i64,
-                isf_i64,
-                g_cnt,
-                tid,
-                lane,
-                ld_r,
-                ld_c_hi,
-                ld_swz,
-                sfa_row_lane,
-                self.inter_local,
-                self.inter_pad,
-                7,
-                self.lut_entries,
-                self.sign_xor_mode,
-                self.rate_s_bits_packed,
-                256,
-            )
         cute.arch.sync_threads()
 
         # Store 16 x 256 BF16 (8,192 B <= 34,048 B) -> 32-lane coalesced 16B v4 stores!
@@ -7101,6 +7950,7 @@ class Bvt33DecodeLayerKernel:
         _ap47: cute.Pointer,
         _ap48: cute.Pointer,
         _ap49: cute.Pointer,
+        _ap50: cute.Pointer,
         _as0: Int64,
         _as1: Int64,
         _as2: Int64,
@@ -7167,6 +8017,7 @@ class Bvt33DecodeLayerKernel:
             _ap47,
             _ap48,
             _ap49,
+            _ap50,
             _as0,
             _as1,
             _as2,
@@ -7240,6 +8091,7 @@ class Bvt33DecodeLayerKernel:
         _ap47: cute.Pointer,
         _ap48: cute.Pointer,
         _ap49: cute.Pointer,
+        _ap50: cute.Pointer,
         _as0: Int64,
         _as1: Int64,
         _as2: Int64,
@@ -7304,6 +8156,7 @@ class Bvt33DecodeLayerKernel:
             _ap47,
             _ap48,
             _ap49,
+            _ap50,
             _as0,
             _as1,
             _as2,
@@ -11471,6 +12324,19 @@ class Bvt33DecodeLayerKernel:
         # =====================================================================
         # PHASE 4 (Zero-Barrier Per-Expert Tile-Major BVT33 FC2 || Overlapped Tile MLP-AR!):
         # =====================================================================
+        w1_lut_p = load_arg_ptr(args_ptr, BVT33_ARG_LUT_U16, Uint16, 16)
+        w2_lut_p = load_arg_ptr(args_ptr, BVT33_ARG_W2_LUT_U16, Uint16, 16)
+        if Int64(w2_lut_p.toint()) != Int64(w1_lut_p.toint()):
+            cute.arch.sync_threads()
+            bvt33_load_codebook_smem_v4_n(
+                s_lut,
+                w2_lut_p,
+                Int32(0),
+                tid,
+                128 if const_expr(self.is_small_m) else 256,
+                self.lut_entries,
+            )
+            cute.arch.sync_threads()
         grid_ctas = smem_flag[15]
         num_groups_p4 = smem_flag[10]
         use_p3_sh_down_p4 = smem_flag[11] != Int32(0)
@@ -13581,6 +14447,12 @@ def _compile_bvt33_decode_cubin(
     max_tokens: int = 16,
     tile_layout: str = "hyb_n32k64",
     sign_xor_mode: str = "hash_msb_d2",
+    w1_sign_xor_mode: str | None = None,
+    w2_sign_xor_mode: str | None = None,
+    allow_dual2_w1: bool = False,
+    allow_dual2_w2: bool = False,
+    allow_dual2_hi_w1: bool = False,
+    allow_dual2_hi_w2: bool = False,
     lut_entries: int = 4096,
     apply_h128_in: bool = True,
     apply_h128_mid: bool = True,
@@ -13642,6 +14514,12 @@ def _compile_bvt33_decode_cubin(
         max_tokens=max_tokens,
         tile_layout=tile_layout,
         sign_xor_mode=sign_xor_mode,
+        w1_sign_xor_mode=w1_sign_xor_mode,
+        w2_sign_xor_mode=w2_sign_xor_mode,
+        allow_dual2_w1=allow_dual2_w1,
+        allow_dual2_w2=allow_dual2_w2,
+        allow_dual2_hi_w1=allow_dual2_hi_w1,
+        allow_dual2_hi_w2=allow_dual2_hi_w2,
         lut_entries=lut_entries,
         apply_h128_in=apply_h128_in,
         apply_h128_mid=apply_h128_mid,
@@ -13709,6 +14587,12 @@ def _compile_bvt33_decode_cubin(
         max_tokens,
         kernel.tile_layout,
         kernel.sign_xor_mode,
+        kernel.w1_sign_xor_mode,
+        kernel.w2_sign_xor_mode,
+        kernel.allow_dual2_w1,
+        kernel.allow_dual2_w2,
+        kernel.allow_dual2_hi_w1,
+        kernel.allow_dual2_hi_w2,
         kernel.lut_entries,
         kernel.apply_h128_in,
         kernel.apply_h128_mid,
@@ -13751,7 +14635,7 @@ def _compile_bvt33_decode_cubin(
             current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
                 "decode.bvt33_ffn" if ffn_only else "decode.bvt33_layer",
-                7 if not kernel.is_small_m else 4,
+                8 if not kernel.is_small_m else 5,
                 key,
             ),
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
@@ -13784,6 +14668,12 @@ def compile_bvt33_decode_layer(
     max_tokens: int = 16,
     tile_layout: str = "hyb_n32k64",
     sign_xor_mode: str = "hash_msb_d2",
+    w1_sign_xor_mode: str | None = None,
+    w2_sign_xor_mode: str | None = None,
+    allow_dual2_w1: bool = False,
+    allow_dual2_w2: bool = False,
+    allow_dual2_hi_w1: bool = False,
+    allow_dual2_hi_w2: bool = False,
     lut_entries: int = 4096,
     apply_h128_in: bool = True,
     apply_h128_mid: bool = True,
@@ -13843,6 +14733,12 @@ def compile_bvt33_decode_layer(
         max_tokens=max_tokens,
         tile_layout=tile_layout,
         sign_xor_mode=sign_xor_mode,
+        w1_sign_xor_mode=w1_sign_xor_mode,
+        w2_sign_xor_mode=w2_sign_xor_mode,
+        allow_dual2_w1=allow_dual2_w1,
+        allow_dual2_w2=allow_dual2_w2,
+        allow_dual2_hi_w1=allow_dual2_hi_w1,
+        allow_dual2_hi_w2=allow_dual2_hi_w2,
         lut_entries=lut_entries,
         apply_h128_in=apply_h128_in,
         apply_h128_mid=apply_h128_mid,
@@ -13905,6 +14801,7 @@ def compile_bvt33_decode_layer(
         lut_u16: torch.Tensor,
         router_w: torch.Tensor,
         scratch: torch.Tensor,
+        w2_lut_u16: torch.Tensor | None = None,
         work_scratch: torch.Tensor | None = None,
         positions: torch.Tensor | None = None,
         cos_sin: torch.Tensor | None = None,
@@ -14094,6 +14991,7 @@ def compile_bvt33_decode_layer(
             _p(next_pre_mix, fb_pre_mix),
             _p(stream_mean, fb),
             _p(head_hidden, fb),
+            _p(w2_lut_u16, int(lut_u16.data_ptr())),
         )
         stream_int = (
             eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream

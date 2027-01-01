@@ -1854,3 +1854,637 @@ def test_bvt33_hyb_e4m3_tail64_i576_e4m3_448_and_ws_f32_chunk2048_cuda():
         (y_chunk.float() - y_ref.float()).norm() / y_ref.float().norm().clamp(min=1e-6)
     )
     assert rel_big < 2e-3, f"ws_f32 2048-chunk M=4096 vs ws_fp16 rel_l2={rel_big:.6f}"
+
+
+def _build_distinct_dual2_lut_u16():
+    """Build a valid 4096-entry [P1_4K_D4 | P2_4K_D4] LUT with two distinct 2048-entry halves."""
+    import numpy as np
+    from b12x.moe._shared.p8.bvt33.lut import build_canonical_hyb8k_d2_u16
+
+    base = build_canonical_hyb8k_d2_u16().copy()
+    p1 = base[:2048].copy()
+    p2 = np.roll(base[2048:4096], 137).copy()
+    return np.concatenate([p1, p2], axis=0).astype(np.uint16)
+
+
+def _decode_hyb_n32k64_plane_py(
+    raw_bytes,
+    *,
+    n_n32: int,
+    n_k64: int,
+    sb_bytes: int,
+    plane_off: int,
+    plane_rate: int,
+    lut_u16,
+    sign_xor_mode: str,
+    rate_s_bits_packed: int,
+):
+    """Independent pure-NumPy single-plane HYB-N32K64 decoder (matches bvt33 ops.py verbatim)."""
+    import numpy as np
+    from b12x.moe._shared.p8.bvt33.ops import (
+        N32K64_RATE_KSTEP,
+        N32K64_RATE_SB_BYTES,
+        n32k64_win_bits,
+    )
+
+    e4m3_tbl = _e4m3_byte_to_f32_table()
+    k_step = N32K64_RATE_KSTEP[plane_rate]
+    win_bits = n32k64_win_bits(plane_rate, rate_s_bits_packed)
+    win_mask = np.uint32((1 << win_bits) - 1)
+    n_words = N32K64_RATE_SB_BYTES[plane_rate] // 128
+    bb_hi = 16 if (k_step & 1) != 0 else 0
+
+    sb_all = raw_bytes.view(np.uint32).reshape(n_n32, n_k64, sb_bytes // 4)
+    w_off = plane_off // 4
+    sb_u32 = sb_all[:, :, w_off : w_off + n_words * 32]
+    lane_w = np.empty((n_n32, n_k64, 32, n_words), dtype=np.uint32)
+    if n_words == 3:
+        lane_w[:, :, :, 0:2] = sb_u32[:, :, 0:64].reshape(n_n32, n_k64, 32, 2)
+        lane_w[:, :, :, 2] = sb_u32[:, :, 64:96]
+    elif n_words == 4:
+        lane_w[:, :, :, 0:4] = sb_u32[:, :, 0:128].reshape(n_n32, n_k64, 32, 4)
+    elif n_words == 5:
+        lane_w[:, :, :, 0:4] = sb_u32[:, :, 0:128].reshape(n_n32, n_k64, 32, 4)
+        lane_w[:, :, :, 4] = sb_u32[:, :, 128:160]
+    elif n_words == 6:
+        lane_w[:, :, :, 0:4] = sb_u32[:, :, 0:128].reshape(n_n32, n_k64, 32, 4)
+        lane_w[:, :, :, 4:6] = sb_u32[:, :, 128:192].reshape(n_n32, n_k64, 32, 2)
+    elif n_words == 7:
+        lane_w[:, :, :, 0:4] = sb_u32[:, :, 0:128].reshape(n_n32, n_k64, 32, 4)
+        lane_w[:, :, :, 4:6] = sb_u32[:, :, 128:192].reshape(n_n32, n_k64, 32, 2)
+        lane_w[:, :, :, 6] = sb_u32[:, :, 192:224]
+    else:
+        lane_w[:, :, :, 0:4] = sb_u32[:, :, 0:128].reshape(n_n32, n_k64, 32, 4)
+        lane_w[:, :, :, 4:8] = sb_u32[:, :, 128:256].reshape(n_n32, n_k64, 32, 4)
+
+    lanes = np.arange(32, dtype=np.int64)
+    src_lanes = (lanes & 0x1C) | ((lanes + 1) & 3)
+    if n_words == 3:
+        w0, w1, w2 = lane_w[..., 0], lane_w[..., 1], lane_w[..., 2]
+        ab0 = (w0 & 0xFFFF) | ((w1 >> 16) << 16)
+        halo_ab = ab0[:, :, src_lanes]
+        a1 = (w1 & 0xFFFF) | ((halo_ab & 0xFFFF) << 16)
+        sl_a = [w0, a1]
+        sl_b = [w1, w2, halo_ab >> 16]
+    elif n_words == 4:
+        w0, w1, w2, w3 = (lane_w[..., i] for i in range(4))
+        ab0 = (w0 & 0xFFFF) | ((w2 & 0xFFFF) << 16)
+        halo_ab = ab0[:, :, src_lanes]
+        sl_a = [w0, w1, halo_ab & 0xFFFF]
+        sl_b = [w2, w3, halo_ab >> 16]
+    elif n_words == 5:
+        w0, w1, w2, w3, w4 = (lane_w[..., i] for i in range(5))
+        ab0 = (w0 & 0xFFFF) | ((w2 >> 16) << 16)
+        halo_ab = ab0[:, :, src_lanes]
+        a2 = (w2 & 0xFFFF) | ((halo_ab & 0xFFFF) << 16)
+        sl_a = [w0, w1, a2]
+        sl_b = [w2, w3, w4, halo_ab >> 16]
+    elif n_words == 6:
+        w0, w1, w2, w3, w4, w5 = (lane_w[..., i] for i in range(6))
+        ab0 = (w0 & 0xFFFF) | ((w3 & 0xFFFF) << 16)
+        halo_ab = ab0[:, :, src_lanes]
+        sl_a = [w0, w1, w2, halo_ab & 0xFFFF]
+        sl_b = [w3, w4, w5, halo_ab >> 16]
+    elif n_words == 7:
+        w0, w1, w2, w3, w4, w5, w6 = (lane_w[..., i] for i in range(7))
+        ab0 = (w0 & 0xFFFF) | ((w3 >> 16) << 16)
+        halo_ab = ab0[:, :, src_lanes]
+        a3 = (w3 & 0xFFFF) | ((halo_ab & 0xFFFF) << 16)
+        sl_a = [w0, w1, w2, a3]
+        sl_b = [w3, w4, w5, w6, halo_ab >> 16]
+    else:
+        w0, w1, w2, w3, w4, w5, w6, w7 = (lane_w[..., i] for i in range(8))
+        ab0 = (w0 & 0xFFFF) | ((w4 & 0xFFFF) << 16)
+        halo_ab = ab0[:, :, src_lanes]
+        sl_a = [w0, w1, w2, w3, halo_ab & 0xFFFF]
+        sl_b = [w4, w5, w6, w7, halo_ab >> 16]
+
+    def _decode_slice(sl, base_bit):
+        out_blk = np.empty((n_n32, n_k64, 32, 32), dtype=np.float32)
+        lut_n = len(lut_u16)
+        for ni in range(4):
+            for pi in range(4):
+                p_idx = ni * 4 + pi
+                bpos = base_bit + p_idx * k_step
+                wi = bpos >> 5
+                sh = bpos & 31
+                if sh == 0:
+                    win = sl[wi]
+                elif sh + win_bits <= 32:
+                    win = sl[wi] >> np.uint32(sh)
+                else:
+                    win = (sl[wi] >> np.uint32(sh)) | (sl[wi + 1] << np.uint32(32 - sh))
+                idx = (win & win_mask).astype(np.uint64)
+                h = (
+                    (idx * np.uint64(0x61C86A4D) + np.uint64(0x85EBCA6B))
+                    & np.uint64(0xFFFFFFFF)
+                ).astype(np.uint32)
+                if sign_xor_mode == "pair_msb_swap":
+                    eff_n = 2048 if lut_n >= 4096 else lut_n
+                    lb = eff_n.bit_length() - 1
+                    sr = 29 - lb
+                    lut_idx = (h >> np.uint32(sr)) & np.uint32(eff_n - 1)
+                    q = lut_u16[lut_idx].astype(np.uint32)
+                    swap = (h & np.uint32(0x20000000)) != 0
+                    q_sw = ((q & 0xFF) << 8) | (q >> 8)
+                    q = np.where(swap, q_sw, q)
+                else:
+                    lb = lut_n.bit_length() - 1
+                    sr = 30 - lb
+                    lut_idx = (h >> np.uint32(sr)) & np.uint32(lut_n - 1)
+                    q = lut_u16[lut_idx].astype(np.uint32)
+                sgn0 = ((h >> np.uint32(30)) & np.uint32(1)) << np.uint32(7)
+                sgn1 = ((h >> np.uint32(31)) & np.uint32(1)) << np.uint32(7)
+                b0 = ((q & np.uint32(0xFF)) ^ sgn0).astype(np.uint8)
+                b1 = (((q >> np.uint32(8)) & np.uint32(0xFF)) ^ sgn1).astype(np.uint8)
+                f0_rt = e4m3_tbl[b0].reshape(n_n32, n_k64, 8, 4)
+                f1_rt = e4m3_tbl[b1].reshape(n_n32, n_k64, 8, 4)
+                row_slice = slice(ni * 8, (ni + 1) * 8)
+                half_off = (pi // 2) * 16
+                sub_off = (pi % 2) * 2
+                for t4 in range(4):
+                    c_base = half_off + t4 * 4 + sub_off
+                    out_blk[:, :, row_slice, c_base] = f0_rt[:, :, :, t4]
+                    out_blk[:, :, row_slice, c_base + 1] = f1_rt[:, :, :, t4]
+        return out_blk
+
+    full = np.concatenate([_decode_slice(sl_a, 0), _decode_slice(sl_b, bb_hi)], axis=-1)
+    return full.transpose(0, 2, 1, 3).reshape(n_n32 * 32, n_k64 * 64)
+
+
+def _decode_hyb_n32k64_matrix_py(
+    codes_u8,
+    offset: int,
+    rate: int,
+    row_scales_f16,
+    lut_u16,
+    *,
+    rows: int,
+    cols: int,
+    sign_xor_mode: str,
+    rate_s_bits_packed: int,
+):
+    """Exact pure-NumPy decoder for single-plane & dual-plane {8,9,10,12} HYB-N32K64 matrices."""
+    import numpy as np
+    from b12x.moe._shared.p8.bvt33.ops import (
+        N32K64_RATE_SB_BYTES,
+        dual2_plane_params,
+        is_dual2_rate,
+    )
+
+    sb_bytes = N32K64_RATE_SB_BYTES[rate]
+    n_n32 = rows // 32
+    n_k64 = cols // 64
+    raw_bytes = (
+        codes_u8.detach().cpu().numpy()[offset : offset + n_n32 * n_k64 * sb_bytes]
+    )
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(rate, "hyb_n32k64")
+    mat = _decode_hyb_n32k64_plane_py(
+        raw_bytes,
+        n_n32=n_n32,
+        n_k64=n_k64,
+        sb_bytes=sb_bytes,
+        plane_off=0,
+        plane_rate=r_hi,
+        lut_u16=lut_u16[:2048] if sign_xor_mode == "pair_msb_swap" else lut_u16,
+        sign_xor_mode=sign_xor_mode,
+        rate_s_bits_packed=rate_s_bits_packed,
+    )
+    if is_dual2_rate(rate):
+        mat_lo = _decode_hyb_n32k64_plane_py(
+            raw_bytes,
+            n_n32=n_n32,
+            n_k64=n_k64,
+            sb_bytes=sb_bytes,
+            plane_off=lo_off,
+            plane_rate=r_lo,
+            lut_u16=lut_u16[2048:4096],
+            sign_xor_mode=sign_xor_mode,
+            rate_s_bits_packed=rate_s_bits_packed,
+        )
+        mat = mat + np.float32(lo_scale) * mat_lo
+    scales = row_scales_f16.detach().cpu().float().numpy().reshape(rows, 1)
+    return mat * scales
+
+
+def _quantize_mxfp8_f32_np(arr):
+    t = torch.from_numpy(arr.copy()).to(torch.float32)
+    orig = t.shape
+    blocks = t.reshape(-1, 32)
+    amax = blocks.abs().amax(dim=-1)
+    req = (amax / 448.0).clamp(min=2.0**-126)
+    exp = torch.ceil(torch.log2(req)).to(torch.int32).clamp(-126, 127)
+    sf = torch.where(amax == 0, torch.full_like(exp, 127), exp + 127)
+    scale = torch.pow(2.0, (sf - 127).to(torch.float32)).unsqueeze(-1)
+    q = (blocks / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return (q.to(torch.float32) * scale).reshape(orig).numpy()
+
+
+def _golden_hyb_n32k64_forward_py(
+    rt: Bvt33Pair8kNativeTPMoE,
+    x_bf16: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    *,
+    quantize_mid: bool = True,
+) -> torch.Tensor:
+    """Exact FP32 golden forward reference for hyb_n32k64 (supports per-matrix xor/LUT, dual2, gated/ungated)."""
+    import numpy as np
+
+    h128 = _h128_matrix_f32()
+    x = x_bf16.detach().cpu().float().numpy()
+    if rt.apply_h128_in:
+        x = (x.reshape(x.shape[0], -1, 128) @ h128).reshape(x.shape)
+    x = _k32_perm_128(x.reshape(x.shape[0], -1, 128)).reshape(x.shape)
+    x = _quantize_mxfp8_f32_np(x)
+
+    w1_lut = rt.pair8k_lut_u8.detach().cpu().numpy().view(np.uint16).reshape(-1)
+    w2_lut = rt.w2_lut_u8.detach().cpu().numpy().view(np.uint16).reshape(-1)
+    w1_rates = rt.w1_expert_rates.detach().cpu().numpy()
+    w2_rates = rt.w2_expert_rates.detach().cpu().numpy()
+    w1_offs = rt.w1_expert_offsets.detach().cpu().numpy()
+    w2_offs = rt.w2_expert_offsets.detach().cpu().numpy()
+    ids = topk_ids.detach().cpu().numpy()
+    wts = topk_weights.detach().cpu().float().numpy()
+    active_e = sorted({int(e) for e in ids.ravel() if 0 <= int(e) < rt.experts})
+    w1_rows = (2 * rt.intermediate) if rt.gated else rt.intermediate
+    w1_mats = {
+        e: _decode_hyb_n32k64_matrix_py(
+            rt.w1_codes,
+            int(w1_offs[e]),
+            int(w1_rates[e]),
+            rt.w1_row_scales[e],
+            w1_lut,
+            rows=w1_rows,
+            cols=rt.hidden,
+            sign_xor_mode=rt.w1_sign_xor_mode,
+            rate_s_bits_packed=rt.rate_s_bits_packed,
+        )
+        for e in active_e
+    }
+    w2_mats = {
+        e: _decode_hyb_n32k64_matrix_py(
+            rt.w2_codes,
+            int(w2_offs[e]),
+            int(w2_rates[e]),
+            rt.w2_row_scales[e],
+            w2_lut,
+            rows=rt.hidden,
+            cols=rt.intermediate,
+            sign_xor_mode=rt.w2_sign_xor_mode,
+            rate_s_bits_packed=rt.rate_s_bits_packed,
+        )
+        for e in active_e
+    }
+    M = x.shape[0]
+    out = np.zeros((M, rt.hidden), dtype=np.float32)
+    lim = float(rt.clamp_scale)
+    for m in range(M):
+        for k in range(rt.topk):
+            e = int(ids[m, k])
+            if e < 0 or e >= rt.experts:
+                continue
+            gu = w1_mats[e] @ x[m]
+            if rt.gated:
+                g = gu[: rt.intermediate]
+                u = gu[rt.intermediate :]
+                if lim > 0.0:
+                    g = np.minimum(g, lim)
+                    u = np.clip(u, -lim, lim)
+                if rt.activation == "silu":
+                    act = (g / (1.0 + np.exp(-np.clip(g, -40.0, 40.0)))) * u
+                else:
+                    r = np.maximum(g, 0.0)
+                    act = (r * r) * u
+            else:
+                if rt.activation == "clamped_relu2" and lim > 0.0:
+                    r = np.maximum(lim * np.tanh(gu / lim), 0.0)
+                else:
+                    r = np.maximum(gu, 0.0)
+                act = r * r
+            if rt.apply_h128_mid:
+                act = (act.reshape(-1, 128) @ h128).reshape(-1)
+            act = _k32_perm_128(act.reshape(-1, 128)).reshape(-1)
+            if quantize_mid:
+                act = _quantize_mxfp8_f32_np(act)
+            out[m] += float(wts[m, k]) * (w2_mats[e] @ act)
+    return torch.from_numpy(out)
+
+
+def _make_hyb_n32k64_runtime(
+    *,
+    w1_rates: list[int],
+    w2_rates: list[int],
+    w1_sign_xor_mode: str,
+    w2_sign_xor_mode: str,
+    w1_lut_u16,
+    w2_lut_u16=None,
+    hidden: int = 512,
+    inter: int = 256,
+    topk: int = 2,
+    gated: bool = True,
+    activation: str = "silu",
+    swiglu_limit: float = 0.0,
+    device: torch.device | str = "cpu",
+    seed: int = 41000,
+):
+    from b12x.moe._shared.p8.bvt33.ops import N32K64_RATE_SB_BYTES
+
+    assert len(w1_rates) == len(w2_rates)
+    experts = len(w1_rates)
+    w1_rows = (2 * inter) if gated else inter
+    n_k64_w1, n_n32_w1 = hidden // 64, w1_rows // 32
+    n_k64_w2, n_n32_w2 = inter // 64, hidden // 32
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    w1_chunks, w2_chunks, w1_offs, w2_offs = [], [], [], []
+    c1 = c2 = 0
+    for r1, r2 in zip(w1_rates, w2_rates):
+        nb1 = n_n32_w1 * n_k64_w1 * N32K64_RATE_SB_BYTES.get(r1, 1024)
+        nb2 = n_n32_w2 * n_k64_w2 * N32K64_RATE_SB_BYTES.get(r2, 1024)
+        w1_offs.append(c1)
+        w2_offs.append(c2)
+        w1_chunks.append(torch.randint(0, 256, (nb1,), generator=g, dtype=torch.uint8))
+        w2_chunks.append(torch.randint(0, 256, (nb2,), generator=g, dtype=torch.uint8))
+        c1 += nb1
+        c2 += nb2
+    tensors = {
+        "w1_codes": torch.cat(w1_chunks),
+        "w1_expert_offsets": torch.tensor(w1_offs, dtype=torch.int64),
+        "w1_expert_rates": torch.tensor(w1_rates, dtype=torch.uint8),
+        "w1_row_scales": (
+            0.004 + 0.003 * torch.rand((experts, w1_rows), generator=g)
+        ).to(torch.float16),
+        "w2_codes": torch.cat(w2_chunks),
+        "w2_expert_offsets": torch.tensor(w2_offs, dtype=torch.int64),
+        "w2_expert_rates": torch.tensor(w2_rates, dtype=torch.uint8),
+        "w2_row_scales": (
+            0.004 + 0.003 * torch.rand((experts, hidden), generator=g)
+        ).to(torch.float16),
+        "codebook_lut_u16": torch.as_tensor(w1_lut_u16, dtype=torch.uint16),
+    }
+    meta = {
+        "codebook": "bvt33-pair8k-e4m3",
+        "alphabet": "e4m3",
+        "tile_layout": "hyb_n32k64",
+        "sign_xor_mode": w1_sign_xor_mode,
+        "rate_ids": "0,1,3,5,6,7",
+        "rate_k_step": "3,4,5,6,7,8",
+        "rate_s_bits": "11,11,11,10,9,8",
+        "gated": "1" if gated else "0",
+        "activation": activation,
+        "apply_h128_in": "1",
+        "apply_h128_mid": "1",
+        "num_experts": str(experts),
+        "hidden_size": str(hidden),
+        "local_intermediate_size": str(inter),
+        "tp_size": "2",
+        "rank": "0",
+        "layer": "0",
+    }
+    return Bvt33Pair8kNativeTPMoE(
+        tensors,
+        meta,
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=torch.device(device),
+        topk=topk,
+        hidden=hidden,
+        intermediate=inter,
+        gated=gated,
+        activation=activation,
+        swiglu_limit=swiglu_limit,
+        w1_sign_xor_mode=w1_sign_xor_mode,
+        w2_sign_xor_mode=w2_sign_xor_mode,
+        w2_codebook_lut_u16=w2_lut_u16,
+        regime1_max_m=128,
+        use_pdl=True,
+    )
+
+
+def test_bvt33_bvt4_dual2_alphabet_and_per_matrix_contract_cpu():
+    """Verify BVT v4 dual-plane rate alphabet {8,9,10,12}, reserved {2,4,11}, per-matrix xor/LUT, and fail-closed checks."""
+    from b12x.moe._shared.p8.bvt33.lut import (
+        PAIR8K_DUAL2_RATE_IDS,
+        PAIR8K_RESERVED_RATE_IDS,
+        build_canonical_hyb8k_d2_u16,
+    )
+    from b12x.moe._shared.p8.bvt33.ops import (
+        N32K64_RATE_SB_BYTES,
+        P8K_RATE_SB_BYTES,
+        RATE_450_DUAL2,
+        RATE_500_DUAL2,
+        RATE_550_DUAL2,
+        RATE_600_DUAL2,
+        dual2_plane_params,
+    )
+    from b12x.moe._shared.p8.bvt33.runtime import _bvt33_bundle_key
+
+    assert PAIR8K_DUAL2_RATE_IDS == frozenset({8, 9, 10, 12})
+    assert PAIR8K_RESERVED_RATE_IDS == frozenset({2, 4, 11})
+    assert P8K_RATE_SB_BYTES[RATE_550_DUAL2] == 1408
+    assert P8K_RATE_SB_BYTES[RATE_600_DUAL2] == 1536
+    assert N32K64_RATE_SB_BYTES[RATE_550_DUAL2] == 1408
+    assert N32K64_RATE_SB_BYTES[RATE_600_DUAL2] == 1536
+    assert dual2_plane_params(RATE_450_DUAL2, "hyb_n32k64") == (3, 1, 640, 125, 0.25)
+    assert dual2_plane_params(RATE_500_DUAL2, "hyb_n32k64") == (3, 3, 640, 125, 0.25)
+    assert dual2_plane_params(RATE_550_DUAL2, "hyb_n32k64") == (5, 3, 768, 124, 0.125)
+    assert dual2_plane_params(RATE_600_DUAL2, "hyb_n32k64") == (5, 5, 768, 124, 0.125)
+    assert dual2_plane_params(RATE_550_DUAL2, "hyb_4x32") == (5, 3, 384, 124, 0.125)
+    assert dual2_plane_params(RATE_600_DUAL2, "hyb_4x32") == (5, 5, 384, 124, 0.125)
+
+    lut_d2 = build_canonical_hyb8k_d2_u16().copy()
+    lut_dual = _build_distinct_dual2_lut_u16()
+
+    # Valid 4.10 bpw mixed runtime (distinct W2 LUT) vs shared LUT
+    rt_mixed = _make_hyb_n32k64_runtime(
+        w1_rates=[7, 7, 7, 7],
+        w2_rates=[7, 12, 8, 7],
+        w1_sign_xor_mode="hash_msb_d2",
+        w2_sign_xor_mode="pair_msb_swap",
+        w1_lut_u16=lut_d2,
+        w2_lut_u16=lut_dual,
+    )
+    assert rt_mixed.w1_sign_xor_mode == "hash_msb_d2"
+    assert rt_mixed.w2_sign_xor_mode == "pair_msb_swap"
+    assert rt_mixed.allow_dual2_w1 is False
+    assert rt_mixed.allow_dual2_hi_w1 is False
+    assert rt_mixed.allow_dual2_w2 is True
+    assert rt_mixed.allow_dual2_hi_w2 is False
+    assert "w2_lut_u16" in rt_mixed.persistent_tensors
+    assert rt_mixed.w2_codebook_lut_u16.data_ptr() == rt_mixed.w2_lut_u16.data_ptr()
+
+    rt_shared = _make_hyb_n32k64_runtime(
+        w1_rates=[7, 7, 7, 7],
+        w2_rates=[7, 12, 8, 7],
+        w1_sign_xor_mode="hash_msb_d2",
+        w2_sign_xor_mode="pair_msb_swap",
+        w1_lut_u16=lut_dual,
+        w2_lut_u16=None,
+    )
+    assert "w2_lut_u16" not in rt_shared.persistent_tensors
+    assert rt_mixed.resident_nbytes - rt_shared.resident_nbytes == 8192
+
+    rt_hi = _make_hyb_n32k64_runtime(
+        w1_rates=[7, 7, 7, 7],
+        w2_rates=[7, 9, 10, 8],
+        w1_sign_xor_mode="hash_msb_d2",
+        w2_sign_xor_mode="pair_msb_swap",
+        w1_lut_u16=lut_d2,
+        w2_lut_u16=lut_dual,
+    )
+    assert rt_hi.allow_dual2_w2 is True and rt_hi.allow_dual2_hi_w2 is True
+    assert _bvt33_bundle_key(rt_mixed.program_spec, 0) != _bvt33_bundle_key(
+        rt_hi.program_spec, 0
+    )
+
+    # Fail-closed: dual2 in W1 with hash_msb_d2, dual2 in W2 with hash_msb_d2, short LUT, reserved {2,4,11}
+    for bad_d2 in (8, 9, 10, 12):
+        with pytest.raises(ValueError, match="w1_expert_rates"):
+            _make_hyb_n32k64_runtime(
+                w1_rates=[bad_d2, 7],
+                w2_rates=[8, 12],
+                w1_sign_xor_mode="hash_msb_d2",
+                w2_sign_xor_mode="pair_msb_swap",
+                w1_lut_u16=lut_d2,
+                w2_lut_u16=lut_dual,
+            )
+        with pytest.raises(ValueError, match="w2_expert_rates"):
+            _make_hyb_n32k64_runtime(
+                w1_rates=[8, 12],
+                w2_rates=[bad_d2, 7],
+                w1_sign_xor_mode="pair_msb_swap",
+                w2_sign_xor_mode="hash_msb_d2",
+                w1_lut_u16=lut_dual,
+                w2_lut_u16=lut_d2,
+            )
+    with pytest.raises(ValueError, match="lut_entries >= 4096"):
+        _make_hyb_n32k64_runtime(
+            w1_rates=[7, 7],
+            w2_rates=[8, 12],
+            w1_sign_xor_mode="hash_msb_d2",
+            w2_sign_xor_mode="pair_msb_swap",
+            w1_lut_u16=lut_d2,
+            w2_lut_u16=lut_dual[:2048],
+        )
+    for reserved in (2, 4, 11):
+        with pytest.raises(ValueError, match="reserved"):
+            _make_hyb_n32k64_runtime(
+                w1_rates=[7, 7],
+                w2_rates=[reserved, 7],
+                w1_sign_xor_mode="pair_msb_swap",
+                w2_sign_xor_mode="pair_msb_swap",
+                w1_lut_u16=lut_dual,
+            )
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt33_hyb_n32k64_mixed_410bpw_dual_lut_cuda():
+    """Verify gated-SiLU 4.10 bpw mixed MoE (W1=hash_msb_d2 R400 + W2=pair_msb_swap {R400,R450,R500}, distinct LUTs) across M=1,2,4,16,128,320."""
+    from b12x.moe._shared.p8.bvt33.lut import build_canonical_hyb8k_d2_u16
+
+    dev = torch.device("cuda:0")
+    lut_w1 = build_canonical_hyb8k_d2_u16().copy()
+    lut_w2 = _build_distinct_dual2_lut_u16()
+    rt = _make_hyb_n32k64_runtime(
+        w1_rates=[7, 7, 7, 7, 7, 7],
+        w2_rates=[7, 12, 8, 7, 12, 8],
+        w1_sign_xor_mode="hash_msb_d2",
+        w2_sign_xor_mode="pair_msb_swap",
+        w1_lut_u16=lut_w1,
+        w2_lut_u16=lut_w2,
+        hidden=512,
+        inter=256,
+        topk=2,
+        gated=True,
+        activation="silu",
+        swiglu_limit=10.0,
+        device=dev,
+        seed=41041,
+    )
+    assert rt.allow_dual2_w1 is False and rt.allow_dual2_w2 is True
+    assert rt.allow_dual2_hi_w2 is False
+    progs = compile_bvt33_programs(rt.program_spec, 320, 0, force_prefill=True)
+    rt.install_compiled_programs(progs, 320, None)
+    scratch = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt.program_spec, 320),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    for m_tok in (1, 2, 4, 16, 128, 320):
+        torch.manual_seed(4100 + m_tok)
+        x = torch.randn((m_tok, 512), dtype=torch.bfloat16, device=dev) * 0.35
+        ids = torch.stack(
+            [(torch.arange(m_tok, device=dev) * 2 + k) % 6 for k in range(2)],
+            dim=-1,
+        ).to(torch.int32)
+        wts = torch.softmax(
+            torch.randn((m_tok, 2), dtype=torch.float32, device=dev), dim=-1
+        )
+        out = rt(x, wts, ids, scratch=scratch)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all(), f"4.10 bpw mixed M={m_tok} non-finite"
+        ref = _golden_hyb_n32k64_forward_py(rt, x, wts, ids, quantize_mid=(m_tok > 16))
+        cos = torch.nn.functional.cosine_similarity(
+            out.cpu().double().flatten(), ref.double().flatten(), dim=0
+        ).item()
+        min_cos = 0.99999 if m_tok <= 16 else 0.99998
+        assert cos >= min_cos, f"4.10 bpw mixed M={m_tok}: cos={cos:.7f} < {min_cos}"
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+@pytest.mark.parametrize("gated,activation", [(True, "silu"), (False, "clamped_relu2")])
+def test_bvt33_hyb_n32k64_r550_r600_sfb124_gated_and_ungated_cuda(
+    gated: bool, activation: str
+):
+    """Verify R550_DUAL2 (9) and R600_DUAL2 (10) (sfb=124 = 0.125x) across gated-SiLU and ungated M=1,4,16,128,320."""
+    dev = torch.device("cuda:0")
+    lut_dual = _build_distinct_dual2_lut_u16()
+    rt = _make_hyb_n32k64_runtime(
+        w1_rates=[5, 8, 9, 10, 12, 9],
+        w2_rates=[7, 12, 8, 9, 10, 10],
+        w1_sign_xor_mode="pair_msb_swap",
+        w2_sign_xor_mode="pair_msb_swap",
+        w1_lut_u16=lut_dual,
+        w2_lut_u16=None,
+        hidden=512,
+        inter=256,
+        topk=2,
+        gated=gated,
+        activation=activation,
+        swiglu_limit=10.0,
+        device=dev,
+        seed=55600 + (1 if gated else 2),
+    )
+    assert rt.allow_dual2_w1 is True and rt.allow_dual2_hi_w1 is True
+    assert rt.allow_dual2_w2 is True and rt.allow_dual2_hi_w2 is True
+    progs = compile_bvt33_programs(rt.program_spec, 320, 0, force_prefill=True)
+    rt.install_compiled_programs(progs, 320, None)
+    scratch = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt.program_spec, 320),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    for m_tok in (1, 4, 16, 128, 320):
+        torch.manual_seed(5560 + m_tok + (0 if gated else 100))
+        x = torch.randn((m_tok, 512), dtype=torch.bfloat16, device=dev) * 0.35
+        ids = torch.stack(
+            [(torch.arange(m_tok, device=dev) * 2 + k) % 6 for k in range(2)],
+            dim=-1,
+        ).to(torch.int32)
+        wts = torch.softmax(
+            torch.randn((m_tok, 2), dtype=torch.float32, device=dev), dim=-1
+        )
+        out = rt(x, wts, ids, scratch=scratch)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all(), (
+            f"R550/R600 gated={gated} M={m_tok} non-finite"
+        )
+        ref = _golden_hyb_n32k64_forward_py(rt, x, wts, ids, quantize_mid=(m_tok > 16))
+        cos = torch.nn.functional.cosine_similarity(
+            out.cpu().double().flatten(), ref.double().flatten(), dim=0
+        ).item()
+        min_cos = 0.99999 if m_tok <= 16 else 0.99998
+        assert cos >= min_cos, (
+            f"R550/R600 gated={gated} M={m_tok}: cos={cos:.7f} < {min_cos}"
+        )

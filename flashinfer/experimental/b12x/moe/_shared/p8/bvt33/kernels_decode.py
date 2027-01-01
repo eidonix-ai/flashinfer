@@ -82,9 +82,11 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b33_fma_f32,
     b33_ld_nc_v4_u32,
     b33_st_shared_v4_u32,
-    b33_mma_4x_e4m3_sfb125,
     b33_mma_4x_e4m3_sfb127,
+    b33_mma_4x_e4m3_sfb_const,
     b33_ue8m0_to_f32,
+    dual2_plane_params,
+    is_dual2_rate,
     bvt33_dot_h2x4_pair8k,
     bvt33_extract_ks_half_pair8k_const,
     bvt33_extract_ks_pair8k_const,
@@ -137,6 +139,27 @@ M16_W1_8W_BASE_SMEM_U32 = 2048 + 20
 M16_W2_BASE_SMEM_U32 = 1584 + 20
 
 
+def _resolve_allow_dual2(
+    tile_layout: str,
+    sign_xor_mode: str,
+    lut_entries: int,
+    allow_dual2: bool | None,
+    allow_dual2_hi: bool | None,
+) -> tuple[bool, bool]:
+    if allow_dual2 is None:
+        d2 = (str(sign_xor_mode) == "hyb_octant_dual2") or (
+            str(tile_layout) in ("hyb_4x32", "hyb_n32k64")
+            and str(sign_xor_mode) == "pair_msb_swap"
+            and int(lut_entries) >= 4096
+        )
+    else:
+        d2 = bool(allow_dual2)
+    d2_hi = bool(d2) if allow_dual2_hi is None else bool(allow_dual2_hi)
+    if d2_hi:
+        d2 = True
+    return d2, d2_hi
+
+
 # =============================================================================
 # 1. REGIME 0 (M = 1..8): Deferred-UE DecW1 (N=8 / Multi-N16) + Multi-N DecW2
 # =============================================================================
@@ -163,8 +186,8 @@ def _p8k_dec_half_loop(
     sb_bytes = Int64(P8K_RATE_SB_BYTES[int(rate)])
     acc = Float32(0.0)
     k128 = k_start
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(int(rate), "n16k128")
+    is_d2 = is_dual2_rate(int(rate))
     s_lut_lo = s_pair + Uint32(lut_entries)
     while k128 < n_k128:
         sbp = base_sb + Int64(k128) * sb_bytes
@@ -181,9 +204,9 @@ def _p8k_dec_half_loop(
                 wp, s_pair, x0, x1, x2, x3, r_hi, lut_entries, sign_xor_mode
             )
             acc = b33_fma_f32(dot, b33_ue8m0_to_f32(ue), acc)
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             raw_lo = bvt33_load_raw_half_const(
-                sbp + Int64(640), lane, half, r_lo, l2_policy, use_noalloc
+                sbp + Int64(lo_off), lane, half, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
                 k32 = (k128 << Int32(2)) + Int32(ks)
@@ -198,7 +221,7 @@ def _p8k_dec_half_loop(
                 dot_lo = bvt33_dot_h2x4_pair8k(
                     wp_lo, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                 )
-                acc = b33_fma_f32(dot_lo, b33_ue8m0_to_f32(ue) * Float32(0.25), acc)
+                acc = b33_fma_f32(dot_lo, b33_ue8m0_to_f32(ue) * Float32(lo_scale), acc)
         k128 = k128 + k_step
     return acc * Float32(32.0)
 
@@ -219,6 +242,8 @@ def _p8k_dec_half_dispatch(
     use_noalloc: cutlass.Constexpr[bool],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ) -> Float32:
     acc = Float32(0.0)
     if rate == Int32(0):
@@ -324,7 +349,7 @@ def _p8k_dec_half_dispatch(
             sign_xor_mode,
         )
     else:
-        if cutlass.const_expr(str(sign_xor_mode) == "hyb_octant_dual2"):
+        if cutlass.const_expr(allow_dual2):
             if rate == Int32(8):
                 acc = _p8k_dec_half_loop(
                     base_sb,
@@ -342,7 +367,7 @@ def _p8k_dec_half_dispatch(
                     lut_entries,
                     sign_xor_mode,
                 )
-            else:
+            elif rate == Int32(12) or cutlass.const_expr(not allow_dual2_hi):
                 acc = _p8k_dec_half_loop(
                     base_sb,
                     s_x_e4m3,
@@ -355,6 +380,40 @@ def _p8k_dec_half_dispatch(
                     half,
                     l2_policy,
                     12,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            elif rate == Int32(9):
+                acc = _p8k_dec_half_loop(
+                    base_sb,
+                    s_x_e4m3,
+                    s_sf_u8,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k128,
+                    lane,
+                    half,
+                    l2_policy,
+                    9,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            else:
+                acc = _p8k_dec_half_loop(
+                    base_sb,
+                    s_x_e4m3,
+                    s_sf_u8,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k128,
+                    lane,
+                    half,
+                    l2_policy,
+                    10,
                     use_noalloc,
                     lut_entries,
                     sign_xor_mode,
@@ -384,8 +443,8 @@ def _p8k_dec_full_compact_loop(
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
     k128 = k_start
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(int(rate), "n16k128")
+    is_d2 = is_dual2_rate(int(rate))
     s_lut_lo = s_pair + Uint32(lut_entries)
     while k128 < n_k128:
         sbp = base_sb + Int64(k128) * sb_bytes
@@ -412,16 +471,16 @@ def _p8k_dec_full_compact_loop(
                 sa,
                 acc1,
             )
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             raw_lo = bvt33_load_raw_const(
-                sbp + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                sbp + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
                 k32 = (k128 << Int32(2)) + Int32(ks)
                 xb = (k32 << Int32(5)) + (t_in_4 << Int32(2))
                 sa_lo = b33_ue8m0_to_f32(
                     b3_ld_shared_u8(s_sf_u8 + Uint32(k32))
-                ) * Float32(0.25)
+                ) * Float32(lo_scale)
                 u4_lo = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb))
                 u4_hi = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb + Int32(16)))
                 x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
@@ -461,6 +520,8 @@ def _p8k_dec_full_compact_dispatch(
     use_noalloc: cutlass.Constexpr[bool],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
@@ -561,7 +622,7 @@ def _p8k_dec_full_compact_dispatch(
             sign_xor_mode,
         )
     else:
-        if cutlass.const_expr(str(sign_xor_mode) == "hyb_octant_dual2"):
+        if cutlass.const_expr(allow_dual2):
             if rate == Int32(8):
                 acc0, acc1 = _p8k_dec_full_compact_loop(
                     base_sb,
@@ -578,7 +639,7 @@ def _p8k_dec_full_compact_dispatch(
                     lut_entries,
                     sign_xor_mode,
                 )
-            else:
+            elif rate == Int32(12) or cutlass.const_expr(not allow_dual2_hi):
                 acc0, acc1 = _p8k_dec_full_compact_loop(
                     base_sb,
                     s_x_e4m3,
@@ -590,6 +651,38 @@ def _p8k_dec_full_compact_dispatch(
                     lane,
                     l2_policy,
                     12,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            elif rate == Int32(9):
+                acc0, acc1 = _p8k_dec_full_compact_loop(
+                    base_sb,
+                    s_x_e4m3,
+                    s_sf_u8,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k128,
+                    lane,
+                    l2_policy,
+                    9,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            else:
+                acc0, acc1 = _p8k_dec_full_compact_loop(
+                    base_sb,
+                    s_x_e4m3,
+                    s_sf_u8,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k128,
+                    lane,
+                    l2_policy,
+                    10,
                     use_noalloc,
                     lut_entries,
                     sign_xor_mode,
@@ -617,8 +710,8 @@ def _p8k_dec_full_loop(
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
     k128 = k_start
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(int(rate), "n16k128")
+    is_d2 = is_dual2_rate(int(rate))
     s_lut_lo = s_pair + Uint32(lut_entries)
     while k128 < n_k128:
         sbp = base_sb + Int64(k128) * sb_bytes
@@ -636,9 +729,9 @@ def _p8k_dec_full_loop(
             acc1 = acc1 + bvt33_dot_h2x4_pair8k(
                 wp1, s_pair, x0, x1, x2, x3, r_hi, lut_entries, sign_xor_mode
             )
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             raw_lo = bvt33_load_raw_const(
-                sbp + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                sbp + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
                 xb0 = (
@@ -654,14 +747,14 @@ def _p8k_dec_full_loop(
                     bvt33_dot_h2x4_pair8k(
                         wp0, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                     ),
-                    Float32(0.25),
+                    Float32(lo_scale),
                     acc0,
                 )
                 acc1 = b33_fma_f32(
                     bvt33_dot_h2x4_pair8k(
                         wp1, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                     ),
-                    Float32(0.25),
+                    Float32(lo_scale),
                     acc1,
                 )
         k128 = k128 + k_step
@@ -682,6 +775,8 @@ def _p8k_dec_full_dispatch(
     use_noalloc: cutlass.Constexpr[bool],
     lut_entries: cutlass.Constexpr[int] = 4096,
     sign_xor_mode: cutlass.Constexpr[str] = "pair_msb",
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
@@ -776,7 +871,7 @@ def _p8k_dec_full_dispatch(
             sign_xor_mode,
         )
     else:
-        if cutlass.const_expr(str(sign_xor_mode) == "hyb_octant_dual2"):
+        if cutlass.const_expr(allow_dual2):
             if rate == Int32(8):
                 acc0, acc1 = _p8k_dec_full_loop(
                     base_sb,
@@ -792,7 +887,7 @@ def _p8k_dec_full_dispatch(
                     lut_entries,
                     sign_xor_mode,
                 )
-            else:
+            elif rate == Int32(12) or cutlass.const_expr(not allow_dual2_hi):
                 acc0, acc1 = _p8k_dec_full_loop(
                     base_sb,
                     s_x_h2,
@@ -803,6 +898,36 @@ def _p8k_dec_full_dispatch(
                     lane,
                     l2_policy,
                     12,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            elif rate == Int32(9):
+                acc0, acc1 = _p8k_dec_full_loop(
+                    base_sb,
+                    s_x_h2,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k128,
+                    lane,
+                    l2_policy,
+                    9,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            else:
+                acc0, acc1 = _p8k_dec_full_loop(
+                    base_sb,
+                    s_x_h2,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k128,
+                    lane,
+                    l2_policy,
+                    10,
                     use_noalloc,
                     lut_entries,
                     sign_xor_mode,
@@ -830,17 +955,17 @@ def _hyb4x32_dec_n32_compact_loop(
     r_in_8 = lane >> Int32(2)
     t4 = lane & Int32(3)
     sb32 = Int64(HYB4X32_RATE_SB32_BYTES[int(rate)])
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(int(rate), "hyb_4x32")
+    is_d2 = is_dual2_rate(int(rate))
     ring_hi_off = Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_hi])
-    ring_lo_off = Int64(320) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
+    ring_lo_off = Int64(lo_off) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
     s_lut_lo = s_pair + Uint32(lut_entries)
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
     acc2 = Float32(0.0)
     acc3 = Float32(0.0)
     k32 = k_start
-    if cutlass.const_expr(int(rate) not in (8, 12)):
+    if cutlass.const_expr(not is_d2):
         k_step2 = k_step + k_step
         while k32 + k_step < n_k32:
             k32_b = k32 + k_step
@@ -955,8 +1080,8 @@ def _hyb4x32_dec_n32_compact_loop(
             sa,
             acc3,
         )
-        if cutlass.const_expr(int(rate) in (8, 12)):
-            sa_lo = sa * Float32(0.25)
+        if cutlass.const_expr(is_d2):
+            sa_lo = sa * Float32(lo_scale)
             sl_lo = bvt33_load_slice_4x32_const(
                 tile_p + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
             )
@@ -1016,17 +1141,17 @@ def _hyb4x32_dec_n32_preexp_loop(
     r_in_8 = lane >> Int32(2)
     t4 = lane & Int32(3)
     sb32 = Int64(HYB4X32_RATE_SB32_BYTES[int(rate)])
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(int(rate), "hyb_4x32")
+    is_d2 = is_dual2_rate(int(rate))
     ring_hi_off = Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_hi])
-    ring_lo_off = Int64(320) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
+    ring_lo_off = Int64(lo_off) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
     s_lut_lo = s_pair + Uint32(lut_entries)
     acc0 = Float32(0.0)
     acc1 = Float32(0.0)
     acc2 = Float32(0.0)
     acc3 = Float32(0.0)
     k32 = k_start
-    if cutlass.const_expr(int(rate) not in (8, 12)):
+    if cutlass.const_expr(not is_d2):
         k_step2 = k_step + k_step
         while k32 + k_step < n_k32:
             k32_b = k32 + k_step
@@ -1085,7 +1210,7 @@ def _hyb4x32_dec_n32_preexp_loop(
         acc3 = acc3 + bvt33_dot_4x32_h2x4_ni(
             sl, s_pair, x0, x1, x2, x3, 3, r_hi, lut_entries, sign_xor_mode
         )
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             sl_lo = bvt33_load_slice_4x32_const(
                 tile_p + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
             )
@@ -1093,28 +1218,28 @@ def _hyb4x32_dec_n32_preexp_loop(
                 bvt33_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 0, r_lo, lut_entries, sign_xor_mode
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc0,
             )
             acc1 = b33_fma_f32(
                 bvt33_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 1, r_lo, lut_entries, sign_xor_mode
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc1,
             )
             acc2 = b33_fma_f32(
                 bvt33_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 2, r_lo, lut_entries, sign_xor_mode
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc2,
             )
             acc3 = b33_fma_f32(
                 bvt33_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 3, r_lo, lut_entries, sign_xor_mode
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc3,
             )
         k32 = k32 + k_step
@@ -1137,8 +1262,9 @@ def _hyb4x32_dec_n32_dispatch(
     lut_entries: cutlass.Constexpr[int],
     sign_xor_mode: cutlass.Constexpr[str],
     pre_expand_x: cutlass.Constexpr[bool],
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
-    allow_d2 = str(sign_xor_mode) == "pair_msb_swap" and int(lut_entries) >= 4096
     a0 = Float32(0.0)
     a1 = Float32(0.0)
     a2 = Float32(0.0)
@@ -1234,7 +1360,7 @@ def _hyb4x32_dec_n32_dispatch(
                 lut_entries,
                 sign_xor_mode,
             )
-        elif cutlass.const_expr(allow_d2):
+        elif cutlass.const_expr(allow_dual2):
             if rate == Int32(8):
                 a0, a1, a2, a3 = _hyb4x32_dec_n32_preexp_loop(
                     base_n32,
@@ -1250,7 +1376,7 @@ def _hyb4x32_dec_n32_dispatch(
                     lut_entries,
                     sign_xor_mode,
                 )
-            else:
+            elif rate == Int32(12) or cutlass.const_expr(not allow_dual2_hi):
                 a0, a1, a2, a3 = _hyb4x32_dec_n32_preexp_loop(
                     base_n32,
                     s_x,
@@ -1261,6 +1387,36 @@ def _hyb4x32_dec_n32_dispatch(
                     lane,
                     l2_policy,
                     12,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            elif rate == Int32(9):
+                a0, a1, a2, a3 = _hyb4x32_dec_n32_preexp_loop(
+                    base_n32,
+                    s_x,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    9,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            else:
+                a0, a1, a2, a3 = _hyb4x32_dec_n32_preexp_loop(
+                    base_n32,
+                    s_x,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    10,
                     use_noalloc,
                     lut_entries,
                     sign_xor_mode,
@@ -1362,7 +1518,7 @@ def _hyb4x32_dec_n32_dispatch(
                 lut_entries,
                 sign_xor_mode,
             )
-        elif cutlass.const_expr(allow_d2):
+        elif cutlass.const_expr(allow_dual2):
             if rate == Int32(8):
                 a0, a1, a2, a3 = _hyb4x32_dec_n32_compact_loop(
                     base_n32,
@@ -1379,7 +1535,7 @@ def _hyb4x32_dec_n32_dispatch(
                     lut_entries,
                     sign_xor_mode,
                 )
-            else:
+            elif rate == Int32(12) or cutlass.const_expr(not allow_dual2_hi):
                 a0, a1, a2, a3 = _hyb4x32_dec_n32_compact_loop(
                     base_n32,
                     s_x,
@@ -1391,6 +1547,38 @@ def _hyb4x32_dec_n32_dispatch(
                     lane,
                     l2_policy,
                     12,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            elif rate == Int32(9):
+                a0, a1, a2, a3 = _hyb4x32_dec_n32_compact_loop(
+                    base_n32,
+                    s_x,
+                    s_sf_u8,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    9,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                )
+            else:
+                a0, a1, a2, a3 = _hyb4x32_dec_n32_compact_loop(
+                    base_n32,
+                    s_x,
+                    s_sf_u8,
+                    s_pair,
+                    k_start,
+                    k_step,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    10,
                     use_noalloc,
                     lut_entries,
                     sign_xor_mode,
@@ -1420,8 +1608,8 @@ def _n32k64_dec_compact_loop(
     """Warp-striped (N32, K64) compact MXFP8 decode loop: coalesced LDG.E.128 + pipelined halo."""
     t4 = lane & Int32(3)
     sb_bytes = Int64(N32K64_RATE_SB_BYTES[int(rate)])
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(int(rate), "hyb_n32k64")
+    is_d2 = is_dual2_rate(int(rate))
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
     k_step_lo = N32K64_RATE_KSTEP[r_lo]
@@ -1433,7 +1621,7 @@ def _n32k64_dec_compact_loop(
     acc3 = Float32(0.0)
     k64 = k64_start
     # 2-stage raw-LDG software pipelining: issue BOTH k64 & k64_n LDG.E.128 BEFORE shfl.idx halo stall!
-    if cutlass.const_expr(int(rate) not in (8, 12)):
+    if cutlass.const_expr(not is_d2):
         k64_step2 = k64_step + k64_step
         while k64 + k64_step < n_k64:
             k64_n = k64 + k64_step
@@ -1939,11 +2127,11 @@ def _n32k64_dec_compact_loop(
                 sab,
                 acc3,
             )
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             sl_la, sl_lb = bvt33_load_n32k64_const(
-                sb_p + Int64(640), lane, r_lo, l2_policy, use_noalloc, evict_first
+                sb_p + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc, evict_first
             )
-            saa_lo = saa * Float32(0.25)
+            saa_lo = saa * Float32(lo_scale)
             acc0 = b33_fma_f32(
                 bvt33_dot_n32k64_h2x4_ni(
                     sl_la,
@@ -2020,7 +2208,7 @@ def _n32k64_dec_compact_loop(
                 xbb = (k32_b << Int32(5)) + (t4 << Int32(2))
                 sab_lo = b33_ue8m0_to_f32(
                     b3_ld_shared_u8(s_sf_u8 + Uint32(k32_b))
-                ) * Float32(0.25)
+                ) * Float32(lo_scale)
                 z0, z1, z2, z3 = b33_e4m3x8_to_h2x4_unscaled(
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb)),
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb + Int32(16))),
@@ -2127,8 +2315,8 @@ def _n32k64_dec_preexp_loop(
     """Warp-striped (N32, K64) pre-expanded half2 decode loop (DecW2 / pre_expand_x)."""
     t4 = lane & Int32(3)
     sb_bytes = Int64(N32K64_RATE_SB_BYTES[int(rate)])
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, _, lo_scale = dual2_plane_params(int(rate), "hyb_n32k64")
+    is_d2 = is_dual2_rate(int(rate))
     k_step_hi = N32K64_RATE_KSTEP[r_hi]
     bb_hi = 16 if (k_step_hi & 1) != 0 else 0
     k_step_lo = N32K64_RATE_KSTEP[r_lo]
@@ -2139,7 +2327,7 @@ def _n32k64_dec_preexp_loop(
     acc2 = Float32(0.0)
     acc3 = Float32(0.0)
     k64 = k64_start
-    if cutlass.const_expr(int(rate) not in (8, 12)):
+    if cutlass.const_expr(not is_d2):
         k64_step2 = k64_step + k64_step
         while k64 + k64_step < n_k64:
             k64_n = k64 + k64_step
@@ -2531,9 +2719,9 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             sl_la, sl_lb = bvt33_load_n32k64_const(
-                sb_p + Int64(640), lane, r_lo, l2_policy, use_noalloc, evict_first
+                sb_p + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc, evict_first
             )
             acc0 = b33_fma_f32(
                 bvt33_dot_n32k64_h2x4_ni(
@@ -2550,7 +2738,7 @@ def _n32k64_dec_preexp_loop(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc0,
             )
             acc1 = b33_fma_f32(
@@ -2568,7 +2756,7 @@ def _n32k64_dec_preexp_loop(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc1,
             )
             acc2 = b33_fma_f32(
@@ -2586,7 +2774,7 @@ def _n32k64_dec_preexp_loop(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc2,
             )
             acc3 = b33_fma_f32(
@@ -2604,7 +2792,7 @@ def _n32k64_dec_preexp_loop(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 ),
-                Float32(0.25),
+                Float32(lo_scale),
                 acc3,
             )
             if k32_b < n_k32:
@@ -2628,7 +2816,7 @@ def _n32k64_dec_preexp_loop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     ),
-                    Float32(0.25),
+                    Float32(lo_scale),
                     acc0,
                 )
                 acc1 = b33_fma_f32(
@@ -2646,7 +2834,7 @@ def _n32k64_dec_preexp_loop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     ),
-                    Float32(0.25),
+                    Float32(lo_scale),
                     acc1,
                 )
                 acc2 = b33_fma_f32(
@@ -2664,7 +2852,7 @@ def _n32k64_dec_preexp_loop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     ),
-                    Float32(0.25),
+                    Float32(lo_scale),
                     acc2,
                 )
                 acc3 = b33_fma_f32(
@@ -2682,7 +2870,7 @@ def _n32k64_dec_preexp_loop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     ),
-                    Float32(0.25),
+                    Float32(lo_scale),
                     acc3,
                 )
         k64 = k64 + k64_step
@@ -2707,6 +2895,8 @@ def _n32k64_dec_dispatch(
     sign_xor_mode: cutlass.Constexpr[str],
     pre_expand_x: cutlass.Constexpr[bool],
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
+    allow_dual2: cutlass.Constexpr[bool] = False,
+    allow_dual2_hi: cutlass.Constexpr[bool] = False,
 ):
     a0 = Float32(0.0)
     a1 = Float32(0.0)
@@ -2815,9 +3005,7 @@ def _n32k64_dec_dispatch(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-        elif cutlass.const_expr(
-            str(sign_xor_mode) == "pair_msb_swap" and int(lut_entries) >= 4096
-        ):
+        elif cutlass.const_expr(allow_dual2):
             if rate == Int32(8):
                 a0, a1, a2, a3 = _n32k64_dec_preexp_loop(
                     base_n32,
@@ -2835,7 +3023,7 @@ def _n32k64_dec_dispatch(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 )
-            else:
+            elif rate == Int32(12) or cutlass.const_expr(not allow_dual2_hi):
                 a0, a1, a2, a3 = _n32k64_dec_preexp_loop(
                     base_n32,
                     s_x,
@@ -2847,6 +3035,40 @@ def _n32k64_dec_dispatch(
                     lane,
                     l2_policy,
                     12,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                    rate_s_bits_packed=rate_s_bits_packed,
+                )
+            elif rate == Int32(9):
+                a0, a1, a2, a3 = _n32k64_dec_preexp_loop(
+                    base_n32,
+                    s_x,
+                    s_pair,
+                    k64_start,
+                    k64_step,
+                    n_k64,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    9,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                    rate_s_bits_packed=rate_s_bits_packed,
+                )
+            else:
+                a0, a1, a2, a3 = _n32k64_dec_preexp_loop(
+                    base_n32,
+                    s_x,
+                    s_pair,
+                    k64_start,
+                    k64_step,
+                    n_k64,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    10,
                     use_noalloc,
                     lut_entries,
                     sign_xor_mode,
@@ -2961,9 +3183,7 @@ def _n32k64_dec_dispatch(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-        elif cutlass.const_expr(
-            str(sign_xor_mode) == "pair_msb_swap" and int(lut_entries) >= 4096
-        ):
+        elif cutlass.const_expr(allow_dual2):
             if rate == Int32(8):
                 a0, a1, a2, a3 = _n32k64_dec_compact_loop(
                     base_n32,
@@ -2982,7 +3202,7 @@ def _n32k64_dec_dispatch(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 )
-            else:
+            elif rate == Int32(12) or cutlass.const_expr(not allow_dual2_hi):
                 a0, a1, a2, a3 = _n32k64_dec_compact_loop(
                     base_n32,
                     s_x,
@@ -2995,6 +3215,42 @@ def _n32k64_dec_dispatch(
                     lane,
                     l2_policy,
                     12,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                    rate_s_bits_packed=rate_s_bits_packed,
+                )
+            elif rate == Int32(9):
+                a0, a1, a2, a3 = _n32k64_dec_compact_loop(
+                    base_n32,
+                    s_x,
+                    s_sf_u8,
+                    s_pair,
+                    k64_start,
+                    k64_step,
+                    n_k64,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    9,
+                    use_noalloc,
+                    lut_entries,
+                    sign_xor_mode,
+                    rate_s_bits_packed=rate_s_bits_packed,
+                )
+            else:
+                a0, a1, a2, a3 = _n32k64_dec_compact_loop(
+                    base_n32,
+                    s_x,
+                    s_sf_u8,
+                    s_pair,
+                    k64_start,
+                    k64_step,
+                    n_k64,
+                    n_k32,
+                    lane,
+                    l2_policy,
+                    10,
                     use_noalloc,
                     lut_entries,
                     sign_xor_mode,
@@ -3026,6 +3282,8 @@ class Bvt33DecW1N8FusedSiluKernel:
         use_pdl: bool = True,
         max_rregcount: int = 64,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.experts = int(experts)
         self.topk = int(topk)
@@ -3042,6 +3300,13 @@ class Bvt33DecW1N8FusedSiluKernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -3180,6 +3445,8 @@ class Bvt33DecW1N8FusedSiluKernel:
                 self.use_noalloc,
                 self.lut_entries,
                 self.sign_xor_mode,
+                self.allow_dual2,
+                self.allow_dual2_hi,
             )
             acc = acc + b3_shfl_xor_f32(acc, 1)
             acc = acc + b3_shfl_xor_f32(acc, 2)
@@ -3267,6 +3534,8 @@ class Bvt33DecW1N16FusedSiluKernel:
         use_pdl: bool = True,
         max_rregcount: int = 64,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.experts = int(experts)
         self.topk = int(topk)
@@ -3284,6 +3553,13 @@ class Bvt33DecW1N16FusedSiluKernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -3485,6 +3761,8 @@ class Bvt33DecW1N16FusedSiluKernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                         self.pre_expand_x,
+                        self.allow_dual2,
+                        self.allow_dual2_hi,
                     )
                     a0 = a0 + b3_shfl_xor_f32(a0, 1)
                     a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -3600,6 +3878,8 @@ class Bvt33DecW1N16FusedSiluKernel:
                             self.sign_xor_mode,
                             self.pre_expand_x,
                             rate_s_bits_packed=self.rate_s_bits_packed,
+                            allow_dual2=self.allow_dual2,
+                            allow_dual2_hi=self.allow_dual2_hi,
                         )
                     a0 = a0 + b3_shfl_xor_f32(a0, 1)
                     a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -3718,6 +3998,8 @@ class Bvt33DecW1N16FusedSiluKernel:
                         self.use_noalloc,
                         self.lut_entries,
                         self.sign_xor_mode,
+                        self.allow_dual2,
+                        self.allow_dual2_hi,
                     )
                 else:
                     acc0, acc1 = _p8k_dec_full_compact_dispatch(
@@ -3734,6 +4016,8 @@ class Bvt33DecW1N16FusedSiluKernel:
                         self.use_noalloc,
                         self.lut_entries,
                         self.sign_xor_mode,
+                        self.allow_dual2,
+                        self.allow_dual2_hi,
                     )
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 1)
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 2)
@@ -3817,6 +4101,8 @@ class Bvt33DecW1N16SplitKKernel:
         use_pdl: bool = True,
         max_rregcount: int = 64,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.experts = int(experts)
         self.topk = int(topk)
@@ -3832,6 +4118,13 @@ class Bvt33DecW1N16SplitKKernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -4024,6 +4317,8 @@ class Bvt33DecW1N16SplitKKernel:
                             self.sign_xor_mode,
                             self.pre_expand_x,
                             rate_s_bits_packed=self.rate_s_bits_packed,
+                            allow_dual2=self.allow_dual2,
+                            allow_dual2_hi=self.allow_dual2_hi,
                         )
                     else:
                         a0, a1, a2, a3 = _hyb4x32_dec_n32_dispatch(
@@ -4041,6 +4336,8 @@ class Bvt33DecW1N16SplitKKernel:
                             self.lut_entries,
                             self.sign_xor_mode,
                             self.pre_expand_x,
+                            self.allow_dual2,
+                            self.allow_dual2_hi,
                         )
                 a0 = a0 + b3_shfl_xor_f32(a0, 1)
                 a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -4237,6 +4534,8 @@ class Bvt33DecW2FusedH128Kernel:
         use_pdl: bool = True,
         max_rregcount: int = 64,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.experts = int(experts)
         self.hidden = int(hidden)
@@ -4252,6 +4551,13 @@ class Bvt33DecW2FusedH128Kernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -4481,6 +4787,8 @@ class Bvt33DecW2FusedH128Kernel:
                         self.lut_entries,
                         self.sign_xor_mode,
                         True,
+                        self.allow_dual2,
+                        self.allow_dual2_hi,
                     )
                     a0 = a0 + b3_shfl_xor_f32(a0, 1)
                     a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -4632,6 +4940,8 @@ class Bvt33DecW2FusedH128Kernel:
                             self.sign_xor_mode,
                             True,
                             rate_s_bits_packed=self.rate_s_bits_packed,
+                            allow_dual2=self.allow_dual2,
+                            allow_dual2_hi=self.allow_dual2_hi,
                         )
                     a0 = a0 + b3_shfl_xor_f32(a0, 1)
                     a0 = a0 + b3_shfl_xor_f32(a0, 2)
@@ -4791,6 +5101,8 @@ class Bvt33DecW2FusedH128Kernel:
                     self.use_noalloc,
                     self.lut_entries,
                     self.sign_xor_mode,
+                    self.allow_dual2,
+                    self.allow_dual2_hi,
                 )
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 1)
                 acc0 = acc0 + b3_shfl_xor_f32(acc0, 2)
@@ -4916,8 +5228,8 @@ def _p8k_m16_w1_4w_kloop(
     inter: cutlass.Constexpr[int] = 0,
 ):
     n_k128 = Int32(hidden // 128)
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, lo_sfb, _ = dual2_plane_params(int(rate), str(tile_layout))
+    is_d2 = is_dual2_rate(int(rate))
     s_lut_lo = s_pair + Uint32(lut_entries)
     if cutlass.const_expr(str(tile_layout) == "hyb_n32k64"):
         n_k128_c = Int32((hidden + 127) // 128)
@@ -4959,9 +5271,7 @@ def _p8k_m16_w1_4w_kloop(
         n_words = N32K64_RATE_SB_BYTES[r_hi] // 128
         # Peel k64=0 Gate raw LDG for rates <= 6 (n_words <= 3) & ungated; rate 7 (n_words == 4) uses intra-k128 ping-pong -> 0 B stack spills at -O3!
         use_cross_k128_g = (
-            (int(rate) not in (8, 12))
-            and exact_k128
-            and ((not gated) or (n_words <= 3))
+            (not is_d2) and exact_k128 and ((not gated) or (n_words <= 3))
         )
         row_g_safe = row_g if (cutlass.const_expr(exact_n) or valid_n) else w1_base_e
         cur_g = (
@@ -4993,7 +5303,7 @@ def _p8k_m16_w1_4w_kloop(
             sfa4 = b3_ld_shared_u32(
                 s_sfa + Uint32((stg * Int32(16) + sfa_row_lane) << Int32(2))
             )
-            if cutlass.const_expr(int(rate) not in (8, 12) and gated and exact_k128):
+            if cutlass.const_expr((not is_d2) and gated and exact_k128):
                 if cutlass.const_expr(exact_n) or valid_n:
                     # half=0: cur_g(k64=2*k128) prefetched when n_words <= 3; rate 7 issues Gate0+Up0 together for 2x MLP with 0 spills!
                     k64_0 = k128 << Int32(1)
@@ -5676,7 +5986,7 @@ def _p8k_m16_w1_4w_kloop(
                     )
                     for ii in cutlass.range_constexpr(16):
                         u_acc[ii] = out_u[ii]
-            elif cutlass.const_expr(int(rate) not in (8, 12) and gated):
+            elif cutlass.const_expr((not is_d2) and gated):
                 for half in cutlass.range_constexpr(2):
                     k64 = (k128 << Int32(1)) + Int32(half)
                     if (k64 < n_k64) and (cutlass.const_expr(exact_n) or valid_n):
@@ -6006,9 +6316,7 @@ def _p8k_m16_w1_4w_kloop(
                             )
                             for ii in cutlass.range_constexpr(16):
                                 u_acc[ii] = out_u[ii]
-            elif cutlass.const_expr(
-                int(rate) not in (8, 12) and (not gated) and exact_k128
-            ):
+            elif cutlass.const_expr((not is_d2) and (not gated) and exact_k128):
                 if valid_n:
                     k64_0 = k128 << Int32(1)
                     sl0_a, sl0_b = bvt33_halo_n32k64_const(cur_g, lane, r_hi)
@@ -6710,9 +7018,9 @@ def _p8k_m16_w1_4w_kloop(
                                 )
                                 for ii in cutlass.range_constexpr(16):
                                     u_acc[ii] = out_u[ii]
-                        if cutlass.const_expr(int(rate) in (8, 12)):
+                        if cutlass.const_expr(is_d2):
                             slg_la, slg_lb = bvt33_load_n32k64_const(
-                                sbg + Int64(640),
+                                sbg + Int64(lo_off),
                                 lane,
                                 r_lo,
                                 l2_policy,
@@ -6770,7 +7078,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            out_g = b33_mma_4x_e4m3_sfb125(
+                            out_g = b33_mma_4x_e4m3_sfb_const(
                                 g_acc[0],
                                 g_acc[1],
                                 g_acc[2],
@@ -6800,6 +7108,7 @@ def _p8k_m16_w1_4w_kloop(
                                 b30,
                                 b31,
                                 sfa4 >> Uint32(ks0 * 8),
+                                lo_sfb,
                             )
                             for ii in cutlass.range_constexpr(16):
                                 g_acc[ii] = out_g[ii]
@@ -6855,7 +7164,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                out_g = b33_mma_4x_e4m3_sfb125(
+                                out_g = b33_mma_4x_e4m3_sfb_const(
                                     g_acc[0],
                                     g_acc[1],
                                     g_acc[2],
@@ -6885,13 +7194,14 @@ def _p8k_m16_w1_4w_kloop(
                                     b30,
                                     b31,
                                     sfa4 >> Uint32(ks1 * 8),
+                                    lo_sfb,
                                 )
                                 for ii in cutlass.range_constexpr(16):
                                     g_acc[ii] = out_g[ii]
                             if cutlass.const_expr(gated):
                                 sbu = sbg + u_stride
                                 slu_la, slu_lb = bvt33_load_n32k64_const(
-                                    sbu + Int64(640),
+                                    sbu + Int64(lo_off),
                                     lane,
                                     r_lo,
                                     l2_policy,
@@ -6949,7 +7259,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                out_u = b33_mma_4x_e4m3_sfb125(
+                                out_u = b33_mma_4x_e4m3_sfb_const(
                                     u_acc[0],
                                     u_acc[1],
                                     u_acc[2],
@@ -6979,6 +7289,7 @@ def _p8k_m16_w1_4w_kloop(
                                     b30,
                                     b31,
                                     sfa4 >> Uint32(ks0 * 8),
+                                    lo_sfb,
                                 )
                                 for ii in cutlass.range_constexpr(16):
                                     u_acc[ii] = out_u[ii]
@@ -7032,7 +7343,7 @@ def _p8k_m16_w1_4w_kloop(
                                         sign_xor_mode,
                                         rate_s_bits_packed=rate_s_bits_packed,
                                     )
-                                    out_u = b33_mma_4x_e4m3_sfb125(
+                                    out_u = b33_mma_4x_e4m3_sfb_const(
                                         u_acc[0],
                                         u_acc[1],
                                         u_acc[2],
@@ -7062,6 +7373,7 @@ def _p8k_m16_w1_4w_kloop(
                                         b30,
                                         b31,
                                         sfa4 >> Uint32(ks1 * 8),
+                                        lo_sfb,
                                     )
                                     for ii in cutlass.range_constexpr(16):
                                         u_acc[ii] = out_u[ii]
@@ -7074,7 +7386,7 @@ def _p8k_m16_w1_4w_kloop(
         r_in_8 = lane >> Int32(2)
         t4 = lane & Int32(3)
         ring_hi_off = Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_hi])
-        ring_lo_off = Int64(320) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
+        ring_lo_off = Int64(lo_off) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
         n32_g = w_n16_g0 >> Int32(1)
         n32_u = w_n16_u0 >> Int32(1)
         stg = Int32(0)
@@ -7159,7 +7471,7 @@ def _p8k_m16_w1_4w_kloop(
                 )
                 for ii in cutlass.range_constexpr(16):
                     g_acc[ii] = out_g[ii]
-                if cutlass.const_expr(int(rate) in (8, 12)):
+                if cutlass.const_expr(is_d2):
                     slg_lo = bvt33_load_slice_4x32_const(
                         tg + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                     )
@@ -7175,7 +7487,7 @@ def _p8k_m16_w1_4w_kloop(
                     b30, b31 = bvt33_unpack_4x32_qmma_ni(
                         slg_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                     )
-                    out_g = b33_mma_4x_e4m3_sfb125(
+                    out_g = b33_mma_4x_e4m3_sfb_const(
                         g_acc[0],
                         g_acc[1],
                         g_acc[2],
@@ -7205,6 +7517,7 @@ def _p8k_m16_w1_4w_kloop(
                         b30,
                         b31,
                         sfa,
+                        lo_sfb,
                     )
                     for ii in cutlass.range_constexpr(16):
                         g_acc[ii] = out_g[ii]
@@ -7258,7 +7571,7 @@ def _p8k_m16_w1_4w_kloop(
                     )
                     for ii in cutlass.range_constexpr(16):
                         u_acc[ii] = out_u[ii]
-                    if cutlass.const_expr(int(rate) in (8, 12)):
+                    if cutlass.const_expr(is_d2):
                         slu_lo = bvt33_load_slice_4x32_const(
                             tu + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                         )
@@ -7274,7 +7587,7 @@ def _p8k_m16_w1_4w_kloop(
                         b30, b31 = bvt33_unpack_4x32_qmma_ni(
                             slu_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                         )
-                        out_u = b33_mma_4x_e4m3_sfb125(
+                        out_u = b33_mma_4x_e4m3_sfb_const(
                             u_acc[0],
                             u_acc[1],
                             u_acc[2],
@@ -7304,6 +7617,7 @@ def _p8k_m16_w1_4w_kloop(
                             b30,
                             b31,
                             sfa,
+                            lo_sfb,
                         )
                         for ii in cutlass.range_constexpr(16):
                             u_acc[ii] = out_u[ii]
@@ -7460,23 +7774,23 @@ def _p8k_m16_w1_4w_kloop(
                 )
                 for ii in cutlass.range_constexpr(16):
                     u_acc[ii] = out_u[ii]
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             rg0_lo = bvt33_load_raw_const(
-                addr_g0 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                addr_g0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             rg1_lo = bvt33_load_raw_const(
-                addr_g1 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                addr_g1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             ru0_lo = (
                 bvt33_load_raw_const(
-                    addr_u0 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                    addr_u0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
                 )
                 if cutlass.const_expr(gated)
                 else rg0_lo
             )
             ru1_lo = (
                 bvt33_load_raw_const(
-                    addr_u1 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                    addr_u1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
                 )
                 if cutlass.const_expr(gated)
                 else rg1_lo
@@ -7507,7 +7821,7 @@ def _p8k_m16_w1_4w_kloop(
                 b30, b31 = bvt33_unpack_qmma_pair8k(
                     wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                out_g = b33_mma_4x_e4m3_sfb125(
+                out_g = b33_mma_4x_e4m3_sfb_const(
                     g_acc[0],
                     g_acc[1],
                     g_acc[2],
@@ -7537,6 +7851,7 @@ def _p8k_m16_w1_4w_kloop(
                     b30,
                     b31,
                     sfa,
+                    lo_sfb,
                 )
                 for ii in cutlass.range_constexpr(16):
                     g_acc[ii] = out_g[ii]
@@ -7559,7 +7874,7 @@ def _p8k_m16_w1_4w_kloop(
                     b30, b31 = bvt33_unpack_qmma_pair8k(
                         wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                     )
-                    out_u = b33_mma_4x_e4m3_sfb125(
+                    out_u = b33_mma_4x_e4m3_sfb_const(
                         u_acc[0],
                         u_acc[1],
                         u_acc[2],
@@ -7589,6 +7904,7 @@ def _p8k_m16_w1_4w_kloop(
                         b30,
                         b31,
                         sfa,
+                        lo_sfb,
                     )
                     for ii in cutlass.range_constexpr(16):
                         u_acc[ii] = out_u[ii]
@@ -7618,6 +7934,8 @@ class Bvt33M16W1Fused4WarpKernel:
         use_pdl: bool = True,
         max_rregcount: int = 128,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -7633,6 +7951,13 @@ class Bvt33M16W1Fused4WarpKernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -7983,16 +8308,7 @@ class Bvt33M16W1Fused4WarpKernel:
                         inter=self.inter,
                     )
                 else:
-                    if cutlass.const_expr(
-                        (
-                            str(self.sign_xor_mode) == "hyb_octant_dual2"
-                            or (
-                                str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64")
-                                and str(self.sign_xor_mode) == "pair_msb_swap"
-                                and int(self.lut_entries) >= 4096
-                            )
-                        )
-                    ):
+                    if cutlass.const_expr(self.allow_dual2):
                         if rate == Int32(8):
                             _p8k_m16_w1_4w_kloop(
                                 g_acc,
@@ -8023,7 +8339,9 @@ class Bvt33M16W1Fused4WarpKernel:
                                 rate_s_bits_packed=self.rate_s_bits_packed,
                                 inter=self.inter,
                             )
-                        else:
+                        elif rate == Int32(12) or cutlass.const_expr(
+                            not self.allow_dual2_hi
+                        ):
                             _p8k_m16_w1_4w_kloop(
                                 g_acc,
                                 u_acc,
@@ -8045,6 +8363,66 @@ class Bvt33M16W1Fused4WarpKernel:
                                 l2_policy,
                                 self.hidden,
                                 12,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                                self.gated,
+                                self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed,
+                                inter=self.inter,
+                            )
+                        elif rate == Int32(9):
+                            _p8k_m16_w1_4w_kloop(
+                                g_acc,
+                                u_acc,
+                                w1_base_e,
+                                w_n16_g0,
+                                w_n16_u0,
+                                s_a,
+                                s_sfa,
+                                s_tok,
+                                s_pair,
+                                packed_a_i64,
+                                scale_flat_i64,
+                                tid,
+                                lane,
+                                ld_r,
+                                ld_c_hi,
+                                ld_swz,
+                                sfa_row_lane,
+                                l2_policy,
+                                self.hidden,
+                                9,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                                self.gated,
+                                self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed,
+                                inter=self.inter,
+                            )
+                        else:
+                            _p8k_m16_w1_4w_kloop(
+                                g_acc,
+                                u_acc,
+                                w1_base_e,
+                                w_n16_g0,
+                                w_n16_u0,
+                                s_a,
+                                s_sfa,
+                                s_tok,
+                                s_pair,
+                                packed_a_i64,
+                                scale_flat_i64,
+                                tid,
+                                lane,
+                                ld_r,
+                                ld_c_hi,
+                                ld_swz,
+                                sfa_row_lane,
+                                l2_policy,
+                                self.hidden,
+                                10,
                                 self.use_noalloc,
                                 self.lut_entries,
                                 self.sign_xor_mode,
@@ -8244,8 +8622,8 @@ def _p8k_m16_w1_8w_kloop(
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     n_k128 = Int32(hidden // 128)
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, lo_sfb, _ = dual2_plane_params(int(rate), str(tile_layout))
+    is_d2 = is_dual2_rate(int(rate))
     s_lut_lo = s_pair + Uint32(lut_entries)
     if cutlass.const_expr(str(tile_layout) == "hyb_n32k64"):
         n_k128_c = Int32((hidden + 127) // 128)
@@ -8266,11 +8644,7 @@ def _p8k_m16_w1_8w_kloop(
         n_words = N32K64_RATE_SB_BYTES[r_hi] // 128
         row_base_8w = w1_base_e + Int64(n32_0) * Int64(n_k64) * sb64
         cur_raw_8w = cute.make_rmem_tensor((n_words,), Uint32)
-        if cutlass.const_expr(
-            exact_k128
-            and int(rate) not in (8, 12)
-            and str(sign_xor_mode) != "pair_msb_swap"
-        ):
+        if cutlass.const_expr(exact_k128 and (not is_d2)):
             if valid_n:
                 r0_init = bvt33_ldg_n32k64_raw(
                     row_base_8w, lane, r_hi, l2_policy, use_noalloc, False
@@ -8301,11 +8675,7 @@ def _p8k_m16_w1_8w_kloop(
             sfa4 = b3_ld_shared_u32(
                 s_sfa + Uint32((stg * Int32(16) + sfa_row_lane) << Int32(2))
             )
-            if cutlass.const_expr(
-                exact_k128
-                and int(rate) not in (8, 12)
-                and str(sign_xor_mode) != "pair_msb_swap"
-            ):
+            if cutlass.const_expr(exact_k128 and (not is_d2)):
                 if valid_n:
                     k64_0 = k128 << Int32(1)
                     sl0_a, sl0_b = bvt33_halo_n32k64_const(
@@ -8836,9 +9206,9 @@ def _p8k_m16_w1_8w_kloop(
                             )
                             for ii in cutlass.range_constexpr(16):
                                 acc[ii] = out_d[ii]
-                        if cutlass.const_expr(int(rate) in (8, 12)):
+                        if cutlass.const_expr(is_d2):
                             sl_la, sl_lb = bvt33_load_n32k64_const(
-                                tp + Int64(640),
+                                tp + Int64(lo_off),
                                 lane,
                                 r_lo,
                                 l2_policy,
@@ -8896,7 +9266,7 @@ def _p8k_m16_w1_8w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            out_d = b33_mma_4x_e4m3_sfb125(
+                            out_d = b33_mma_4x_e4m3_sfb_const(
                                 acc[0],
                                 acc[1],
                                 acc[2],
@@ -8926,6 +9296,7 @@ def _p8k_m16_w1_8w_kloop(
                                 b30,
                                 b31,
                                 sfa4 >> Uint32(ks0 * 8),
+                                lo_sfb,
                             )
                             for ii in cutlass.range_constexpr(16):
                                 acc[ii] = out_d[ii]
@@ -8981,7 +9352,7 @@ def _p8k_m16_w1_8w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                out_d = b33_mma_4x_e4m3_sfb125(
+                                out_d = b33_mma_4x_e4m3_sfb_const(
                                     acc[0],
                                     acc[1],
                                     acc[2],
@@ -9011,6 +9382,7 @@ def _p8k_m16_w1_8w_kloop(
                                     b30,
                                     b31,
                                     sfa4 >> Uint32(ks1 * 8),
+                                    lo_sfb,
                                 )
                                 for ii in cutlass.range_constexpr(16):
                                     acc[ii] = out_d[ii]
@@ -9023,7 +9395,7 @@ def _p8k_m16_w1_8w_kloop(
         r_in_8 = lane >> Int32(2)
         t4 = lane & Int32(3)
         ring_hi_off = Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_hi])
-        ring_lo_off = Int64(320) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
+        ring_lo_off = Int64(lo_off) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
         n32_0 = w_n16_0 >> Int32(1)
         stg = Int32(0)
         k128 = Int32(0)
@@ -9107,7 +9479,7 @@ def _p8k_m16_w1_8w_kloop(
                 )
                 for ii in cutlass.range_constexpr(16):
                     acc[ii] = out_d[ii]
-                if cutlass.const_expr(int(rate) in (8, 12)):
+                if cutlass.const_expr(is_d2):
                     sl_lo = bvt33_load_slice_4x32_const(
                         tp + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                     )
@@ -9123,7 +9495,7 @@ def _p8k_m16_w1_8w_kloop(
                     b30, b31 = bvt33_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                     )
-                    out_d = b33_mma_4x_e4m3_sfb125(
+                    out_d = b33_mma_4x_e4m3_sfb_const(
                         acc[0],
                         acc[1],
                         acc[2],
@@ -9153,6 +9525,7 @@ def _p8k_m16_w1_8w_kloop(
                         b30,
                         b31,
                         sfa,
+                        lo_sfb,
                     )
                     for ii in cutlass.range_constexpr(16):
                         acc[ii] = out_d[ii]
@@ -9246,12 +9619,12 @@ def _p8k_m16_w1_8w_kloop(
             )
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             r0_lo = bvt33_load_raw_const(
-                addr0 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                addr0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             r1_lo = bvt33_load_raw_const(
-                addr1 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                addr1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
                 a_addr = s_a + Uint32(
@@ -9275,7 +9648,7 @@ def _p8k_m16_w1_8w_kloop(
                 b30, b31 = bvt33_unpack_qmma_pair8k(
                     wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                out_d = b33_mma_4x_e4m3_sfb125(
+                out_d = b33_mma_4x_e4m3_sfb_const(
                     acc[0],
                     acc[1],
                     acc[2],
@@ -9305,6 +9678,7 @@ def _p8k_m16_w1_8w_kloop(
                     b30,
                     b31,
                     sfa,
+                    lo_sfb,
                 )
                 for ii in cutlass.range_constexpr(16):
                     acc[ii] = out_d[ii]
@@ -9333,6 +9707,8 @@ class Bvt33M16W1Fused8WarpKernel:
         use_pdl: bool = True,
         max_rregcount: int = 128,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -9347,6 +9723,13 @@ class Bvt33M16W1Fused8WarpKernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -9672,16 +10055,7 @@ class Bvt33M16W1Fused8WarpKernel:
                         rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 else:
-                    if cutlass.const_expr(
-                        (
-                            str(self.sign_xor_mode) == "hyb_octant_dual2"
-                            or (
-                                str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64")
-                                and str(self.sign_xor_mode) == "pair_msb_swap"
-                                and int(self.lut_entries) >= 4096
-                            )
-                        )
-                    ):
+                    if cutlass.const_expr(self.allow_dual2):
                         if rate == Int32(8):
                             _p8k_m16_w1_8w_kloop(
                                 acc,
@@ -9708,7 +10082,9 @@ class Bvt33M16W1Fused8WarpKernel:
                                 self.tile_layout,
                                 rate_s_bits_packed=self.rate_s_bits_packed,
                             )
-                        else:
+                        elif rate == Int32(12) or cutlass.const_expr(
+                            not self.allow_dual2_hi
+                        ):
                             _p8k_m16_w1_8w_kloop(
                                 acc,
                                 w1_base_e,
@@ -9728,6 +10104,58 @@ class Bvt33M16W1Fused8WarpKernel:
                                 l2_policy,
                                 self.hidden,
                                 12,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                                self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed,
+                            )
+                        elif rate == Int32(9):
+                            _p8k_m16_w1_8w_kloop(
+                                acc,
+                                w1_base_e,
+                                w_n16_0,
+                                s_a,
+                                s_sfa,
+                                s_tok,
+                                s_pair,
+                                packed_a_i64,
+                                scale_flat_i64,
+                                tid,
+                                lane,
+                                ld_r,
+                                ld_c_hi,
+                                ld_swz,
+                                sfa_row_lane,
+                                l2_policy,
+                                self.hidden,
+                                9,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                                self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed,
+                            )
+                        else:
+                            _p8k_m16_w1_8w_kloop(
+                                acc,
+                                w1_base_e,
+                                w_n16_0,
+                                s_a,
+                                s_sfa,
+                                s_tok,
+                                s_pair,
+                                packed_a_i64,
+                                scale_flat_i64,
+                                tid,
+                                lane,
+                                ld_r,
+                                ld_c_hi,
+                                ld_swz,
+                                sfa_row_lane,
+                                l2_policy,
+                                self.hidden,
+                                10,
                                 self.use_noalloc,
                                 self.lut_entries,
                                 self.sign_xor_mode,
@@ -9871,8 +10299,8 @@ def _p8k_m16_w2_kloop(
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
 ):
     n_k128 = Int32(inter // 128)
-    r_hi = 3 if int(rate) in (8, 12) else int(rate)
-    r_lo = 1 if int(rate) == 12 else 3
+    r_hi, r_lo, lo_off, lo_sfb, _ = dual2_plane_params(int(rate), str(tile_layout))
+    is_d2 = is_dual2_rate(int(rate))
     s_lut_lo = s_pair + Uint32(lut_entries)
     if cutlass.const_expr(str(tile_layout) == "hyb_n32k64"):
         n_k128_c = Int32((inter + 127) // 128)
@@ -9897,11 +10325,7 @@ def _p8k_m16_w2_kloop(
         )
         cur_w2 = (
             bvt33_ldg_n32k64_raw(row_base_w2, lane, r_hi, l2_policy, use_noalloc, False)
-            if cutlass.const_expr(
-                exact_k128
-                and int(rate) not in (8, 12)
-                and str(sign_xor_mode) != "pair_msb_swap"
-            )
+            if cutlass.const_expr(exact_k128 and (not is_d2))
             else ()
         )
         stg = Int32(0)
@@ -9929,11 +10353,7 @@ def _p8k_m16_w2_kloop(
             sfa4 = b3_ld_shared_u32(
                 s_sfa + Uint32((stg * Int32(16) + sfa_row_lane) << Int32(2))
             )
-            if cutlass.const_expr(
-                exact_k128
-                and int(rate) not in (8, 12)
-                and str(sign_xor_mode) != "pair_msb_swap"
-            ):
+            if cutlass.const_expr(exact_k128 and (not is_d2)):
                 if cutlass.const_expr(int(n_n32_max) == 0) or valid_n:
                     k64_0 = k128 << Int32(1)
                     sl0_a, sl0_b = bvt33_halo_n32k64_const(cur_w2, lane, r_hi)
@@ -10463,9 +10883,9 @@ def _p8k_m16_w2_kloop(
                             )
                             for ii in cutlass.range_constexpr(16):
                                 d_acc[ii] = out_d[ii]
-                        if cutlass.const_expr(int(rate) in (8, 12)):
+                        if cutlass.const_expr(is_d2):
                             sl_la, sl_lb = bvt33_load_n32k64_const(
-                                tp + Int64(640),
+                                tp + Int64(lo_off),
                                 lane,
                                 r_lo,
                                 l2_policy,
@@ -10523,7 +10943,7 @@ def _p8k_m16_w2_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            out_d = b33_mma_4x_e4m3_sfb125(
+                            out_d = b33_mma_4x_e4m3_sfb_const(
                                 d_acc[0],
                                 d_acc[1],
                                 d_acc[2],
@@ -10553,6 +10973,7 @@ def _p8k_m16_w2_kloop(
                                 b30,
                                 b31,
                                 sfa4 >> Uint32(ks0 * 8),
+                                lo_sfb,
                             )
                             for ii in cutlass.range_constexpr(16):
                                 d_acc[ii] = out_d[ii]
@@ -10608,7 +11029,7 @@ def _p8k_m16_w2_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                out_d = b33_mma_4x_e4m3_sfb125(
+                                out_d = b33_mma_4x_e4m3_sfb_const(
                                     d_acc[0],
                                     d_acc[1],
                                     d_acc[2],
@@ -10638,6 +11059,7 @@ def _p8k_m16_w2_kloop(
                                     b30,
                                     b31,
                                     sfa4 >> Uint32(ks1 * 8),
+                                    lo_sfb,
                                 )
                                 for ii in cutlass.range_constexpr(16):
                                     d_acc[ii] = out_d[ii]
@@ -10650,7 +11072,7 @@ def _p8k_m16_w2_kloop(
         r_in_8 = lane >> Int32(2)
         t4 = lane & Int32(3)
         ring_hi_off = Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_hi])
-        ring_lo_off = Int64(320) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
+        ring_lo_off = Int64(lo_off) + Int64(r_in_8) * Int64(8 * P8K_RATE_KSTEP[r_lo])
         n32_0 = w_n16_0 >> Int32(1)
         stg = Int32(0)
         k128 = Int32(0)
@@ -10735,7 +11157,7 @@ def _p8k_m16_w2_kloop(
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
-                if cutlass.const_expr(int(rate) in (8, 12)):
+                if cutlass.const_expr(is_d2):
                     sl_lo = bvt33_load_slice_4x32_const(
                         tp + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                     )
@@ -10751,7 +11173,7 @@ def _p8k_m16_w2_kloop(
                     b30, b31 = bvt33_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                     )
-                    out_d = b33_mma_4x_e4m3_sfb125(
+                    out_d = b33_mma_4x_e4m3_sfb_const(
                         d_acc[0],
                         d_acc[1],
                         d_acc[2],
@@ -10781,6 +11203,7 @@ def _p8k_m16_w2_kloop(
                         b30,
                         b31,
                         sfa,
+                        lo_sfb,
                     )
                     for ii in cutlass.range_constexpr(16):
                         d_acc[ii] = out_d[ii]
@@ -10875,12 +11298,12 @@ def _p8k_m16_w2_kloop(
             )
             for ii in cutlass.range_constexpr(16):
                 d_acc[ii] = out_d[ii]
-        if cutlass.const_expr(int(rate) in (8, 12)):
+        if cutlass.const_expr(is_d2):
             r0_lo = bvt33_load_raw_const(
-                addr0 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                addr0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             r1_lo = bvt33_load_raw_const(
-                addr1 + Int64(640), lane, r_lo, l2_policy, use_noalloc
+                addr1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
                 a_addr = s_a + Uint32(
@@ -10904,7 +11327,7 @@ def _p8k_m16_w2_kloop(
                 b30, b31 = bvt33_unpack_qmma_pair8k(
                     wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                out_d = b33_mma_4x_e4m3_sfb125(
+                out_d = b33_mma_4x_e4m3_sfb_const(
                     d_acc[0],
                     d_acc[1],
                     d_acc[2],
@@ -10934,6 +11357,7 @@ def _p8k_m16_w2_kloop(
                     b30,
                     b31,
                     sfa,
+                    lo_sfb,
                 )
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
@@ -10960,6 +11384,8 @@ class Bvt33M16W2Kernel:
         use_pdl: bool = True,
         max_rregcount: int = 96,
         rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+        allow_dual2: bool | None = None,
+        allow_dual2_hi: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.inter = int(inter)
@@ -10972,6 +11398,13 @@ class Bvt33M16W2Kernel:
         self.use_noalloc = bool(use_noalloc)
         self.use_pdl = bool(use_pdl)
         self.max_rregcount = int(max_rregcount)
+        self.allow_dual2, self.allow_dual2_hi = _resolve_allow_dual2(
+            self.tile_layout,
+            self.sign_xor_mode,
+            self.lut_entries,
+            allow_dual2,
+            allow_dual2_hi,
+        )
 
     @cute.jit
     def __call__(
@@ -11287,16 +11720,7 @@ class Bvt33M16W2Kernel:
                         rate_s_bits_packed=self.rate_s_bits_packed,
                     )
                 else:
-                    if cutlass.const_expr(
-                        (
-                            str(self.sign_xor_mode) == "hyb_octant_dual2"
-                            or (
-                                str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64")
-                                and str(self.sign_xor_mode) == "pair_msb_swap"
-                                and int(self.lut_entries) >= 4096
-                            )
-                        )
-                    ):
+                    if cutlass.const_expr(self.allow_dual2):
                         if rate == Int32(8):
                             _p8k_m16_w2_kloop(
                                 d_acc,
@@ -11324,7 +11748,9 @@ class Bvt33M16W2Kernel:
                                 self.tile_layout,
                                 rate_s_bits_packed=self.rate_s_bits_packed,
                             )
-                        else:
+                        elif rate == Int32(12) or cutlass.const_expr(
+                            not self.allow_dual2_hi
+                        ):
                             _p8k_m16_w2_kloop(
                                 d_acc,
                                 w2_base_e,
@@ -11345,6 +11771,60 @@ class Bvt33M16W2Kernel:
                                 l2_policy,
                                 self.inter,
                                 12,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                                self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed,
+                            )
+                        elif rate == Int32(9):
+                            _p8k_m16_w2_kloop(
+                                d_acc,
+                                w2_base_e,
+                                w_n16_0,
+                                s_a,
+                                s_sfa,
+                                s_pair,
+                                ia_i64,
+                                isf_i64,
+                                t_off,
+                                t_cnt,
+                                tid,
+                                lane,
+                                ld_r,
+                                ld_c_hi,
+                                ld_swz,
+                                sfa_row_lane,
+                                l2_policy,
+                                self.inter,
+                                9,
+                                self.use_noalloc,
+                                self.lut_entries,
+                                self.sign_xor_mode,
+                                self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed,
+                            )
+                        else:
+                            _p8k_m16_w2_kloop(
+                                d_acc,
+                                w2_base_e,
+                                w_n16_0,
+                                s_a,
+                                s_sfa,
+                                s_pair,
+                                ia_i64,
+                                isf_i64,
+                                t_off,
+                                t_cnt,
+                                tid,
+                                lane,
+                                ld_r,
+                                ld_c_hi,
+                                ld_swz,
+                                sfa_row_lane,
+                                l2_policy,
+                                self.inter,
+                                10,
                                 self.use_noalloc,
                                 self.lut_entries,
                                 self.sign_xor_mode,

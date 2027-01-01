@@ -128,6 +128,14 @@ class Bvt33Query:
     lut_entries: int = 4096
     per_rate_lut: bool = False
     sign_xor_mode: str = "pair_msb"
+    w1_sign_xor_mode: str | None = None
+    w2_sign_xor_mode: str | None = None
+    w2_lut_entries: int | None = None
+    w2_per_rate_lut: bool | None = None
+    allow_dual2_w1: bool | None = None
+    allow_dual2_w2: bool | None = None
+    allow_dual2_hi_w1: bool | None = None
+    allow_dual2_hi_w2: bool | None = None
     tile_layout: str = "n16k128"
     rate_s_bits_packed: int = _N32K64_DEFAULT_SBITS_PACKED
     use_pdl: bool = True

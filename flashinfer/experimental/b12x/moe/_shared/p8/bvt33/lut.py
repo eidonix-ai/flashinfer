@@ -52,8 +52,8 @@ PAIR8K_RATE_ID_NAMES: dict[int, str] = {
     12: "r450_dual2",
 }
 PAIR8K_SUPPORTED_RATE_IDS: frozenset[int] = frozenset({0, 1, 3, 5, 6, 7})
-PAIR8K_DUAL2_RATE_IDS: frozenset[int] = frozenset({8, 12})
-PAIR8K_RESERVED_RATE_IDS: frozenset[int] = frozenset({2, 4, 9, 10, 11})
+PAIR8K_DUAL2_RATE_IDS: frozenset[int] = frozenset({8, 9, 10, 12})
+PAIR8K_RESERVED_RATE_IDS: frozenset[int] = frozenset({2, 4, 11})
 
 
 @functools.lru_cache(maxsize=1)
@@ -216,7 +216,11 @@ def validate_pair8k_expert_rates(
         detail = ", ".join(
             f"{r} ({PAIR8K_RATE_ID_NAMES[r]}, reserved/unimplemented)"
             if r in PAIR8K_RESERVED_RATE_IDS
-            else f"{r} (unknown)"
+            else (
+                f"{r} ({PAIR8K_RATE_ID_NAMES[r]}, dual-plane requires pair_msb_swap/hyb_octant_dual2)"
+                if r in PAIR8K_DUAL2_RATE_IDS
+                else f"{r} (unknown)"
+            )
             for r in bad
         )
         raise ValueError(

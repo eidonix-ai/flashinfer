@@ -445,6 +445,9 @@ class TrellisMxP8Contract:
     num_luts: int = 0
     sign_xor_mode: str = ""
     lut_sha256: str = ""
+    w1_sign_xor_mode: str = ""
+    w2_sign_xor_mode: str = ""
+    w2_lut_sha256: str = ""
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
     w2_output_h512_fused: bool = False
@@ -473,6 +476,12 @@ class TrellisMxP8Contract:
             out["num_luts"] = int(self.num_luts)
             out["sign_xor_mode"] = self.sign_xor_mode
             out["lut_sha256"] = self.lut_sha256
+            if self.w1_sign_xor_mode and self.w1_sign_xor_mode != self.sign_xor_mode:
+                out["w1_sign_xor_mode"] = self.w1_sign_xor_mode
+            if self.w2_sign_xor_mode and self.w2_sign_xor_mode != self.sign_xor_mode:
+                out["w2_sign_xor_mode"] = self.w2_sign_xor_mode
+            if self.w2_lut_sha256 and self.w2_lut_sha256 != self.lut_sha256:
+                out["w2_lut_sha256"] = self.w2_lut_sha256
             out["apply_h128_in"] = bool(self.apply_h128_in)
             out["apply_h128_mid"] = bool(self.apply_h128_mid)
             out["w2_output_h512_fused"] = bool(self.w2_output_h512_fused)
@@ -1697,6 +1706,31 @@ def attach_trellismx_p8_runtime(
                 getattr(runtime, "pair8k_lut_sha256", ""),
             )
         ),
+        w1_sign_xor_mode=str(
+            getattr(
+                runtime,
+                "w1_sign_xor_mode",
+                getattr(runtime, "sign_xor_mode", ""),
+            )
+        ),
+        w2_sign_xor_mode=str(
+            getattr(
+                runtime,
+                "w2_sign_xor_mode",
+                getattr(runtime, "sign_xor_mode", ""),
+            )
+        ),
+        w2_lut_sha256=str(
+            getattr(
+                runtime,
+                "w2_codebook_lut_sha256",
+                getattr(
+                    runtime,
+                    "codebook_lut_sha256",
+                    getattr(runtime, "pair8k_lut_sha256", ""),
+                ),
+            )
+        ),
         apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
         apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
         w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
@@ -2178,6 +2212,31 @@ def prepare_trellismx_bvt32_experts(
                 runtime,
                 "codebook_lut_sha256",
                 getattr(runtime, "pair8k_lut_sha256", ""),
+            )
+        ),
+        w1_sign_xor_mode=str(
+            getattr(
+                runtime,
+                "w1_sign_xor_mode",
+                getattr(runtime, "sign_xor_mode", ""),
+            )
+        ),
+        w2_sign_xor_mode=str(
+            getattr(
+                runtime,
+                "w2_sign_xor_mode",
+                getattr(runtime, "sign_xor_mode", ""),
+            )
+        ),
+        w2_lut_sha256=str(
+            getattr(
+                runtime,
+                "w2_codebook_lut_sha256",
+                getattr(
+                    runtime,
+                    "codebook_lut_sha256",
+                    getattr(runtime, "pair8k_lut_sha256", ""),
+                ),
             )
         ),
         apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
@@ -3199,6 +3258,14 @@ def plan_p8_execution(
                 lut_entries=int(getattr(spec, "lut_entries", 4096)),
                 per_rate_lut=bool(getattr(spec, "per_rate_lut", False)),
                 sign_xor_mode=str(getattr(spec, "sign_xor_mode", "pair_msb")),
+                w1_sign_xor_mode=getattr(spec, "w1_sign_xor_mode", None),
+                w2_sign_xor_mode=getattr(spec, "w2_sign_xor_mode", None),
+                w2_lut_entries=getattr(spec, "w2_lut_entries", None),
+                w2_per_rate_lut=getattr(spec, "w2_per_rate_lut", None),
+                allow_dual2_w1=getattr(spec, "allow_dual2_w1", None),
+                allow_dual2_w2=getattr(spec, "allow_dual2_w2", None),
+                allow_dual2_hi_w1=getattr(spec, "allow_dual2_hi_w1", None),
+                allow_dual2_hi_w2=getattr(spec, "allow_dual2_hi_w2", None),
                 tile_layout=tile_layout,
                 rate_s_bits_packed=int(getattr(spec, "rate_s_bits_packed", 0x89AAAA)),
                 use_pdl=bool(getattr(spec, "use_pdl", True)),

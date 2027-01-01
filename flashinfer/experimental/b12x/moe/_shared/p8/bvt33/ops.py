@@ -36,8 +36,33 @@ from b12x.moe._shared.p8.bvt32.ops import (
 
 RATE_150 = 0
 RATE_500_DUAL2 = 8
+RATE_550_DUAL2 = 9
+RATE_600_DUAL2 = 10
 RATE_450_DUAL2 = 12
-P8K_RATE_SB_BYTES = {0: 384, 1: 512, 3: 640, 5: 768, 6: 896, 7: 1024, 8: 1280, 12: 1152}
+DUAL2_RATE_IDS = (RATE_500_DUAL2, RATE_550_DUAL2, RATE_600_DUAL2, RATE_450_DUAL2)
+DUAL2_LO_RATE_IDS = (RATE_500_DUAL2, RATE_450_DUAL2)
+DUAL2_HI_RATE_IDS = (RATE_550_DUAL2, RATE_600_DUAL2)
+# Canonical Vernier dual-plane layout table:
+#   rate_id -> (r_hi, r_lo, lo_off_sb_bytes, lo_sfb, lo_scale_f32)
+# For hyb_4x32 (K=32 tiles), lo_off = lo_off_sb_bytes // 2.
+DUAL2_PLANE_SPEC: dict[int, tuple[int, int, int, int, float]] = {
+    RATE_450_DUAL2: (RATE_250, RATE_200, 640, 125, 0.25),
+    RATE_500_DUAL2: (RATE_250, RATE_250, 640, 125, 0.25),
+    RATE_550_DUAL2: (RATE_300, RATE_250, 768, 124, 0.125),
+    RATE_600_DUAL2: (RATE_300, RATE_300, 768, 124, 0.125),
+}
+P8K_RATE_SB_BYTES = {
+    0: 384,
+    1: 512,
+    3: 640,
+    5: 768,
+    6: 896,
+    7: 1024,
+    8: 1280,
+    9: 1408,
+    10: 1536,
+    12: 1152,
+}
 P8K_RATE_KSTEP = {0: 3, 1: 4, 3: 5, 5: 6, 6: 7, 7: 8}
 P8K_RATE_LBITS = {0: 11, 1: 12, 3: 13, 5: 14, 6: 14, 7: 14}
 HYB_RATE_LBITS = {0: 12, 1: 13, 3: 14, 5: 15, 6: 16, 7: 16}
@@ -45,9 +70,30 @@ HYB_HASH_M = 0x61C86A4D
 HYB_HASH_C = 0x85EBCA6B
 
 
+def is_dual2_rate(rate: int) -> bool:
+    """Return True if ``rate`` is a Vernier dual-plane rate id ({8, 9, 10, 12})."""
+    return int(rate) in DUAL2_PLANE_SPEC
+
+
+def dual2_plane_params(
+    rate: int, tile_layout: str = "hyb_n32k64"
+) -> tuple[int, int, int, int, float]:
+    """Return ``(r_hi, r_lo, lo_off_bytes, lo_sfb, lo_scale_f32)`` for any rate id.
+
+    Single-plane rates return ``(rate, rate, 0, 127, 1.0)``.
+    """
+    r = int(rate)
+    spec = DUAL2_PLANE_SPEC.get(r)
+    if spec is None:
+        return (r, r, 0, 127, 1.0)
+    r_hi, r_lo, lo_off_sb, lo_sfb, lo_scale = spec
+    lo_off = (lo_off_sb // 2) if str(tile_layout) == "hyb_4x32" else lo_off_sb
+    return (r_hi, r_lo, lo_off, lo_sfb, lo_scale)
+
+
 @cute.jit
 def _p8k_sb_bytes_dyn(rate: Int32) -> Int64:
-    """Return exact superblock stride (32 * B bytes) for PAIR8K single-plane rate_id."""
+    """Return exact superblock stride (32 * B bytes) for PAIR8K / HYB-N32K64 rate_id."""
     res = Int64(1024)
     if rate == Int32(0):
         res = Int64(384)
@@ -61,9 +107,16 @@ def _p8k_sb_bytes_dyn(rate: Int32) -> Int64:
         res = Int64(896)
     elif rate == Int32(8):
         res = Int64(1280)
+    elif rate == Int32(9):
+        res = Int64(1408)
+    elif rate == Int32(10):
+        res = Int64(1536)
     elif rate == Int32(12):
         res = Int64(1152)
     return res
+
+
+_n32k64_sb_bytes_dyn = _p8k_sb_bytes_dyn
 
 
 # =============================================================================
@@ -874,6 +927,326 @@ def b33_mma_4x_e4m3_sfb125(
     )
 
 
+@dsl_user_op
+def b33_mma_4x_e4m3_sfb124(
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    d20: Float32,
+    d21: Float32,
+    d22: Float32,
+    d23: Float32,
+    d30: Float32,
+    d31: Float32,
+    d32: Float32,
+    d33: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
+    sfa: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, ...]:
+    """Fused 4x SM120 block-scaled QMMA (e4m3 x e4m3) with Vernier UE8M0 sfb=124 (2^-3 = 0.125x)."""
+    asm = """
+        {
+            .reg .u32 sfb_c;
+            mov.u32 sfb_c, 124;
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$0, $1, $2, $3}, {$16, $17, $18, $19}, {$20, $21}, {$0, $1, $2, $3}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$4, $5, $6, $7}, {$16, $17, $18, $19}, {$22, $23}, {$4, $5, $6, $7}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$8, $9, $10, $11}, {$16, $17, $18, $19}, {$24, $25}, {$8, $9, $10, $11}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$12, $13, $14, $15}, {$16, $17, $18, $19}, {$26, $27}, {$12, $13, $14, $15}, {$28}, {0, 0}, {sfb_c}, {0, 0};
+        }
+        """
+    constraints = (
+        "=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,"
+        "r,r,r,r,r,r,r,r,r,r,r,r,r,"
+        "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+    )
+    operands = [
+        Uint32(v).ir_value(loc=loc, ip=ip)
+        for v in (a0, a1, a2, a3, b00, b01, b10, b11, b20, b21, b30, b31, sfa)
+    ] + [
+        Float32(v).ir_value(loc=loc, ip=ip)
+        for v in (
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+        )
+    ]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 16),
+        operands,
+        asm,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16)
+    )
+
+
+@dsl_user_op
+def b33_mma_4x_e4m3_sfb_u32(
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    d20: Float32,
+    d21: Float32,
+    d22: Float32,
+    d23: Float32,
+    d30: Float32,
+    d31: Float32,
+    d32: Float32,
+    d33: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
+    sfa: Uint32,
+    sfb: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Float32, ...]:
+    """Fused 4x SM120 block-scaled QMMA (e4m3 x e4m3) with dynamic UE8M0 sfb register (127/125/124)."""
+    asm = """
+        {
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$0, $1, $2, $3}, {$16, $17, $18, $19}, {$20, $21}, {$0, $1, $2, $3}, {$28}, {0, 0}, {$29}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$4, $5, $6, $7}, {$16, $17, $18, $19}, {$22, $23}, {$4, $5, $6, $7}, {$28}, {0, 0}, {$29}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$8, $9, $10, $11}, {$16, $17, $18, $19}, {$24, $25}, {$8, $9, $10, $11}, {$28}, {0, 0}, {$29}, {0, 0};
+            mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+            {$12, $13, $14, $15}, {$16, $17, $18, $19}, {$26, $27}, {$12, $13, $14, $15}, {$28}, {0, 0}, {$29}, {0, 0};
+        }
+        """
+    constraints = (
+        "=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,=f,"
+        "r,r,r,r,r,r,r,r,r,r,r,r,r,r,"
+        "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+    )
+    operands = [
+        Uint32(v).ir_value(loc=loc, ip=ip)
+        for v in (a0, a1, a2, a3, b00, b01, b10, b11, b20, b21, b30, b31, sfa, sfb)
+    ] + [
+        Float32(v).ir_value(loc=loc, ip=ip)
+        for v in (
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+        )
+    ]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 16),
+        operands,
+        asm,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16)
+    )
+
+
+@cute.jit
+def b33_mma_4x_e4m3_sfb_const(
+    d00: Float32,
+    d01: Float32,
+    d02: Float32,
+    d03: Float32,
+    d10: Float32,
+    d11: Float32,
+    d12: Float32,
+    d13: Float32,
+    d20: Float32,
+    d21: Float32,
+    d22: Float32,
+    d23: Float32,
+    d30: Float32,
+    d31: Float32,
+    d32: Float32,
+    d33: Float32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
+    sfa: Uint32,
+    sfb_scale: cutlass.Constexpr[int],
+):
+    """Compile-time specialized 4x QMMA selecting sfb=127 (1.0x), 125 (0.25x), or 124 (0.125x)."""
+    if cutlass.const_expr(int(sfb_scale) == 127):
+        return b33_mma_4x_e4m3_sfb127(
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+            a0,
+            a1,
+            a2,
+            a3,
+            b00,
+            b01,
+            b10,
+            b11,
+            b20,
+            b21,
+            b30,
+            b31,
+            sfa,
+        )
+    if cutlass.const_expr(int(sfb_scale) == 125):
+        return b33_mma_4x_e4m3_sfb125(
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+            a0,
+            a1,
+            a2,
+            a3,
+            b00,
+            b01,
+            b10,
+            b11,
+            b20,
+            b21,
+            b30,
+            b31,
+            sfa,
+        )
+    return b33_mma_4x_e4m3_sfb124(
+        d00,
+        d01,
+        d02,
+        d03,
+        d10,
+        d11,
+        d12,
+        d13,
+        d20,
+        d21,
+        d22,
+        d23,
+        d30,
+        d31,
+        d32,
+        d33,
+        a0,
+        a1,
+        a2,
+        a3,
+        b00,
+        b01,
+        b10,
+        b11,
+        b20,
+        b21,
+        b30,
+        b31,
+        sfa,
+    )
+
+
 @cute.jit
 def bvt33_load_raw_const(
     sbp: Int64,
@@ -1531,11 +1904,23 @@ __all__ = [
     "b33_ld_shared_u16",
     "b33_mma_4x_e4m3_sfb127",
     "b33_mma_4x_e4m3_sfb125",
+    "b33_mma_4x_e4m3_sfb124",
+    "b33_mma_4x_e4m3_sfb_const",
+    "b33_mma_4x_e4m3_sfb_u32",
     "b33_shfl_xor_u32",
     "b33_hyb_octant_decode_u16",
     "HYB_RATE_LBITS",
+    "DUAL2_HI_RATE_IDS",
+    "DUAL2_LO_RATE_IDS",
+    "DUAL2_PLANE_SPEC",
+    "DUAL2_RATE_IDS",
     "RATE_450_DUAL2",
     "RATE_500_DUAL2",
+    "RATE_550_DUAL2",
+    "RATE_600_DUAL2",
+    "_n32k64_sb_bytes_dyn",
+    "dual2_plane_params",
+    "is_dual2_rate",
     "b33_red_add_f32",
     "b33_red_add_v2_f32",
     "b33_red_add_v4_f32",
@@ -1569,6 +1954,8 @@ HYB4X32_RATE_SB32_BYTES = {
     6: 448,
     7: 512,
     8: 640,
+    9: 704,
+    10: 768,
     12: 576,
 }
 HYB4X32_RATE_SBITS = {0: 10, 1: 10, 3: 10, 5: 10, 6: 9, 7: 8}
@@ -1591,6 +1978,10 @@ def _hyb4x32_sb32_bytes_dyn(rate: Int32) -> Int64:
         res = Int64(448)
     elif rate == Int32(8):
         res = Int64(640)
+    elif rate == Int32(9):
+        res = Int64(704)
+    elif rate == Int32(10):
+        res = Int64(768)
     elif rate == Int32(12):
         res = Int64(576)
     return res
@@ -1913,6 +2304,8 @@ N32K64_RATE_SB_BYTES = {
     6: 896,
     7: 1024,
     8: 1280,
+    9: 1408,
+    10: 1536,
     12: 1152,
 }
 
