@@ -288,7 +288,7 @@ def _bvt33_default_config(query: Bvt33Query, device) -> Bvt33LaunchConfig:
             arm=arm, use_noalloc=default_noalloc, m16_w2_schedule="6c80r"
         )
     if tokens <= 1024:
-        min_8w_m = 6 if compact else 16
+        min_8w_m = 6 if (compact or is_hyb_n32k64) else 16
         use_8w = bool(query.gated) and (min_8w_m <= tokens < m16_4w_min)
         arm = "m16_8w" if use_8w else "m16_4w"
         return Bvt33LaunchConfig(
@@ -436,7 +436,7 @@ def _bvt33_runtime_auto_arm_for_chunk(
         max_n8_r = 32 if compact_sm else 16
         return "dec_n8" if R <= max_n8_r else "dec_n16"
     if M <= int(query.regime1_max_m):
-        min_8w_m = 6 if compact_sm else 16
+        min_8w_m = 6 if (compact_sm or query.tile_layout == "hyb_n32k64") else 16
         use_4w = (
             (not query.gated) or (M < min_8w_m) or (M >= int(query.m16_w1_4w_min_m))
         )

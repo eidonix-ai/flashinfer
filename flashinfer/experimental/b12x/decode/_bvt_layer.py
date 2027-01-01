@@ -5370,6 +5370,7 @@ class Bvt33DecodeLayerKernel:
         slot_bias: int = 0,
         num_banks: int = LAMPORT_NUM_BANKS,
         ffn_only: bool = False,
+        use_mhc: bool = True,
         use_pdl: bool = True,
     ) -> None:
         if epilogue_mode not in VALID_EPILOGUE_MODES:
@@ -5532,6 +5533,18 @@ class Bvt33DecodeLayerKernel:
             )
         self.num_banks = int(num_banks)
         self.ffn_only = bool(ffn_only)
+        self.use_mhc = bool(use_mhc)
+        if not self.use_mhc:
+            if not self.ffn_only:
+                raise ValueError(
+                    "Bvt33DecodeLayerKernel use_mhc=False requires ffn_only=True"
+                )
+            if self.write_stream_mean:
+                raise ValueError(
+                    "Bvt33DecodeLayerKernel use_mhc=False does not support write_stream_mean=True"
+                )
+            self.has_attn_fn = False
+            self.run_ffn_fn = False
         self.use_pdl = bool(use_pdl)
 
         # Dual-occupancy GB202 regime selection.
@@ -7603,6 +7616,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=False,
+                    use_mhc=self.use_mhc,
                 )
                 st_shared_v4_u32(smem_base + (tid << Int32(4)), ry0, ry1, ry2, ry3)
 
@@ -7650,6 +7664,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=False,
+                    use_mhc=self.use_mhc,
                 )
                 st_shared_v4_u32(
                     smem_base + Int32(2048) + (tid << Int32(4)),
@@ -7773,6 +7788,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=False,
+                    use_mhc=self.use_mhc,
                 )
                 st_shared_v4_u32(smem_base + (tid << Int32(4)), ry0, ry1, ry2, ry3)
             cute.arch.sync_threads()
@@ -7892,6 +7908,7 @@ class Bvt33DecodeLayerKernel:
                     write_stream_mean=self.write_stream_mean,
                     has_token_scale=False,
                     store_y_pre=store_y_pre,
+                    use_mhc=self.use_mhc,
                 )
                 r += Int32(self.num_warps)
             cute.arch.sync_threads()
@@ -13503,6 +13520,7 @@ class Bvt33DecodeLayerKernel:
                                     write_stream_mean=self.write_stream_mean,
                                     has_token_scale=False,
                                     store_y_pre=False,
+                                    use_mhc=self.use_mhc,
                                 )
                                 st_shared_v4_u32(
                                     smem_base + (tid << Int32(4)), ry0, ry1, ry2, ry3
@@ -13672,6 +13690,7 @@ class Bvt33DecodeLayerKernel:
                                             write_stream_mean=self.write_stream_mean,
                                             has_token_scale=False,
                                             store_y_pre=False,
+                                            use_mhc=self.use_mhc,
                                         )
                                     )
                                     st_shared_v4_u32(
@@ -13782,6 +13801,7 @@ class Bvt33DecodeLayerKernel:
                                 write_stream_mean=self.write_stream_mean,
                                 has_token_scale=False,
                                 store_y_pre=True,
+                                use_mhc=self.use_mhc,
                             )
                             r += r_stride_p4
 
@@ -14069,6 +14089,7 @@ class Bvt33DecodeLayerKernel:
                             epilogue_mode=self.epilogue_mode,
                             write_stream_mean=self.write_stream_mean,
                             has_token_scale=False,
+                            use_mhc=self.use_mhc,
                         )
                         r += r_stride_p4
                     cute.arch.sync_threads()
@@ -14203,6 +14224,7 @@ class Bvt33DecodeLayerKernel:
                             epilogue_mode=self.epilogue_mode,
                             write_stream_mean=self.write_stream_mean,
                             has_token_scale=False,
+                            use_mhc=self.use_mhc,
                         )
                         r += Int32(self.num_warps)
                     tile_t += grid_ctas
@@ -14487,6 +14509,7 @@ def _compile_bvt33_decode_cubin(
     emit_next_mxfp8: bool = True,
     num_banks: int = LAMPORT_NUM_BANKS,
     ffn_only: bool = False,
+    use_mhc: bool = True,
     use_pdl: bool = True,
 ):
     eff_transport, eff_mlp_transport, eff_wire_mode = (
@@ -14555,6 +14578,7 @@ def _compile_bvt33_decode_cubin(
         device_slot_selection=True,
         slot_bias=0,
         num_banks=num_banks,
+        use_mhc=use_mhc,
         use_pdl=use_pdl,
     )
     fake_args = (
@@ -14626,8 +14650,10 @@ def _compile_bvt33_decode_cubin(
         emit_next_mxfp8,
         num_banks,
         ffn_only,
+        kernel.use_mhc,
         use_pdl,
     )
+    opt_level = 2 if kernel.is_small_m else 3
     with torch.cuda.device(ordinal):
         compiled = b12x_compile(
             kernel,
@@ -14635,10 +14661,13 @@ def _compile_bvt33_decode_cubin(
             current_cuda_stream(ordinal),
             compile_spec=KernelCompileSpec.from_key(
                 "decode.bvt33_ffn" if ffn_only else "decode.bvt33_layer",
-                8 if not kernel.is_small_m else 5,
+                9 if not kernel.is_small_m else 6,
                 key,
             ),
-            options=f"--opt-level 3 --ptxas-options=--maxrregcount={kernel.max_rregcount}",
+            options=(
+                f"--opt-level {opt_level} "
+                f"--ptxas-options=--maxrregcount={kernel.max_rregcount}"
+            ),
         )
         measured_bpsm = query_persistent_blocks_per_sm(
             compiled,
@@ -14710,6 +14739,7 @@ def compile_bvt33_decode_layer(
     slot_bias: int = 0,
     num_banks: int = LAMPORT_NUM_BANKS,
     ffn_only: bool = False,
+    use_mhc: bool = True,
     use_pdl: bool = True,
 ) -> Callable:
     """Compile and cache a single-launch persistent BVT33 HYB-E4M3 decode megakernel."""
@@ -14773,6 +14803,7 @@ def compile_bvt33_decode_layer(
         emit_next_mxfp8=emit_next_mxfp8,
         num_banks=num_banks,
         ffn_only=ffn_only,
+        use_mhc=use_mhc,
         use_pdl=use_pdl,
     )
     compiled = bundle.compiled

@@ -1114,7 +1114,7 @@ def _bvt33_scratch_layout(
     alloc("d_tile_off", max_tiles * 4)
     alloc("d_tile_cnt", max_tiles * 4)
     alloc("d_meta", 16 * 4)
-    alloc("d_w1_splitk", min(R, 16) * 4 * 2 * I * 4)
+    alloc("d_w1_splitk", min(R, 48) * 4 * 2 * I * 4)
     return offsets, max(cur, BVT32_ARENA_ALIGNMENT)
 
 
@@ -2030,10 +2030,11 @@ class Bvt33Pair8kNativeTPMoE:
                 else:
                     rep_w1 = int(force_dec_n_rep) if force_dec_n_rep > 0 else 1
                     split_k_w1 = int(force_dec_split_k)
+                    max_sk_r = 48 if self.tile_layout == "hyb_n32k64" else 16
                     if (
                         split_k_w1 <= 0
                         and self.tile_layout in ("hyb_4x32", "hyb_n32k64")
-                        and R <= 16
+                        and R <= max_sk_r
                         and rep_w1 == 1
                     ):
                         gx = (self.intermediate + 31) // 32
@@ -2041,10 +2042,13 @@ class Bvt33Pair8kNativeTPMoE:
                             self.tile_layout == "hyb_n32k64"
                             and (self.hidden // 64) >= 8
                         ):
-                            # Fill 1 wave (<= 5 CTAs/SM) to eliminate tail waves!
-                            if gx * R * 4 <= eff_sms * 5:
+                            # Fill 1 wave (<= 5 CTAs/SM, or <= 9 CTAs/SM for narrow
+                            # I_local <= 256 where gx <= 8 underfills 188-SM GPUs)
+                            # to eliminate tail waves!
+                            sk_cap = eff_sms * (9 if gx <= 8 else 5)
+                            if gx * R * 4 <= sk_cap:
                                 split_k_w1 = 4
-                            elif gx * R * 2 <= eff_sms * 5:
+                            elif gx * R * 2 <= sk_cap:
                                 split_k_w1 = 2
                             else:
                                 split_k_w1 = 1
@@ -2059,7 +2063,7 @@ class Bvt33Pair8kNativeTPMoE:
                     if (
                         split_k_w1 > 1
                         and progs.dec_w1_n16_splitk is not None
-                        and R <= 16
+                        and R <= max_sk_r
                     ):
                         p_sk = sptrs["d_w1_splitk"]
                         progs.dec_w1_n16_splitk(
@@ -2158,7 +2162,7 @@ class Bvt33Pair8kNativeTPMoE:
                     Int32(M),
                     stream,
                 )
-                min_8w_m = 6 if compact_sm else 16
+                min_8w_m = 6 if (compact_sm or self.tile_layout == "hyb_n32k64") else 16
                 if not self.gated:
                     use_4w = True
                 elif force_m16_w1 == "4w":

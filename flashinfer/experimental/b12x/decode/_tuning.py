@@ -34,6 +34,7 @@ class DecodeLayerQuery:
     epilogue_mode: int = 0
     has_attn_fn: bool = True
     run_ffn_fn: bool = True
+    use_mhc: bool = True
     write_stream_mean: bool = False
     has_token_scale: bool = False
     fuse_inv_rope: bool = True
@@ -126,6 +127,10 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         raise ValueError(
             f"invalid wire_mode {query.wire_mode!r}; expected one of {_SUPPORTED_WIRE_MODES}"
         )
+    if not query.use_mhc and query.backend != "bvt33_ffn":
+        raise ValueError(
+            f"DecodeLayerQuery use_mhc=False requires backend='bvt33_ffn', got {query.backend!r}"
+        )
     validate_decode_geometry(
         backend=query.backend,
         hidden_size=query.hidden_size,
@@ -174,7 +179,7 @@ def _parameters(query: DecodeLayerQuery, _device=None) -> dict[str, tuple[object
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=25,
+    query_schema_version=26,
     config_schema_version=23,
     query_fields=frozenset(DecodeLayerQuery.__dataclass_fields__),
     config_fields=frozenset(DecodeLayerConfig.__dataclass_fields__),

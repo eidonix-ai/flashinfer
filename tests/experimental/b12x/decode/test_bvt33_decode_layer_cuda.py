@@ -626,6 +626,7 @@ def _full_bvt33_layer_fp32_reference(
     epilogue_mode: int = EPILOGUE_FUSED_NEXT_PRE_ATTN,
     write_stream_mean: bool = False,
     ffn_only: bool = False,
+    use_mhc: bool = True,
     max_tokens: int = 16,
 ) -> dict[str, torch.Tensor | None]:
     m = resid_in.shape[0]
@@ -674,9 +675,12 @@ def _full_bvt33_layer_fp32_reference(
         resid_mid = attn_mhc["resid_out"]
         y_ffn_norm = attn_mhc["y_norm"]
 
-    next_pre, ffn_post, ffn_comb = mhc_fn_sinkhorn_reference(
-        resid_mid, ffn_fn, ffn_scale, ffn_bias
-    )
+    if use_mhc:
+        next_pre, ffn_post, ffn_comb = mhc_fn_sinkhorn_reference(
+            resid_mid, ffn_fn, ffn_scale, ffn_bias
+        )
+    else:
+        next_pre = ffn_post = ffn_comb = None
 
     topk_ids, topk_w = _router_topk_ref(
         y_ffn_norm,
@@ -720,6 +724,28 @@ def _full_bvt33_layer_fp32_reference(
             local_mlp = (local_mlp + sh_out).to(torch.bfloat16).to(torch.float32)
         mlp_sum = mlp_sum + local_mlp
     mlp_ar = mlp_sum.to(torch.bfloat16)
+
+    if not use_mhc:
+        resid_out = (resid_mid.to(torch.float32) + mlp_ar.to(torch.float32)).to(
+            torch.bfloat16
+        )
+        next_y_norm = None
+        if epilogue_mode != EPILOGUE_POST_ONLY:
+            y_f32 = resid_out.to(torch.float32)
+            rstd = torch.rsqrt((y_f32 * y_f32).mean(dim=-1, keepdim=True) + 1e-6)
+            next_y_norm = (y_f32 * rstd * next_norm_w.to(torch.float32)).to(
+                torch.bfloat16
+            )
+        return {
+            "resid_out": resid_out,
+            "next_y_norm": next_y_norm,
+            "next_pre_mix": None,
+            "stream_mean": None,
+            "head_hidden": None,
+            "topk_ids": topk_ids,
+            "topk_w": topk_w,
+            "y_ffn_norm": y_ffn_norm,
+        }
 
     ffn_ref = mhc_post_contract_norm_reference(
         mlp_ar,
@@ -2434,3 +2460,452 @@ def test_bvt33_decode_layer_bvt4_dual2_mixed_and_hi_cuda():
                 label=f"{label} M={m} next_y_norm",
                 min_cos=0.99999,
             )
+
+
+def test_bvt_decode_ffn_no_mhc_glm54_parity_cuda():
+    """Verify BvtDecodeFfnKernel (use_mhc=False) on GLM-5.4 shape (H=6144, I=512, E=256, K=8, sh=512)."""
+    _require_sm120(1)
+    dev = torch.device("cuda:0")
+    hidden_size, inter_local, experts, top_k, shared_inter = 6144, 512, 256, 8, 512
+
+    # Fail-closed guards
+    with pytest.raises(ValueError, match="use_mhc=False requires ffn_only=True"):
+        compile_bvt33_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=1,
+            rank=0,
+            max_tokens=16,
+            ffn_only=False,
+            use_mhc=False,
+        )
+    with pytest.raises(ValueError, match="write_stream_mean=True"):
+        compile_bvt33_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=1,
+            rank=0,
+            max_tokens=16,
+            ffn_only=True,
+            use_mhc=False,
+            write_stream_mean=True,
+        )
+
+    bt, _ = _make_synthetic_bvt33_weights(
+        experts=experts,
+        hidden_size=hidden_size,
+        inter_local=inter_local,
+        device=dev,
+        seed=54001,
+    )
+    g = torch.Generator(device="cpu").manual_seed(54002)
+    router_w = (torch.randn((experts, hidden_size), generator=g) * 0.05).to(
+        device=dev, dtype=torch.bfloat16
+    )
+    correction_bias = (torch.randn((experts,), generator=g) * 0.02).to(
+        device=dev, dtype=torch.float32
+    )
+    next_norm_w = (1.0 + 0.1 * torch.randn((hidden_size,), generator=g)).to(
+        device=dev, dtype=torch.bfloat16
+    )
+    sh_gu_w, sh_gu_s, sh_gu_deq = _quantize_mxfp8_linear_weight(
+        (torch.randn((2 * shared_inter, hidden_size), generator=g) * 0.03).to(dev)
+    )
+    sh_down_w, sh_down_s, sh_down_deq = _quantize_mxfp8_linear_weight(
+        (torch.randn((hidden_size, shared_inter), generator=g) * 0.03).to(dev)
+    )
+
+    for label, max_tokens, ep_mode, m_list in [
+        ("glm54_smallm_fused_norm", 16, EPILOGUE_FUSED_NEXT_PRE_ATTN, (1, 4, 6, 16)),
+        ("glm54_midm_post_only", 32, EPILOGUE_POST_ONLY, (6, 20)),
+    ]:
+        runner = compile_bvt33_decode_layer(
+            0,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=1,
+            rank=0,
+            max_tokens=max_tokens,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="hash_msb_d2",
+            apply_h128_in=True,
+            apply_h128_mid=True,
+            epilogue_mode=ep_mode,
+            score_func="sigmoid",
+            renormalize=True,
+            has_correction_bias=True,
+            swiglu_limit=None,
+            ffn_only=True,
+            use_mhc=False,
+        )
+        scratch = torch.empty(
+            (runner.layout.total_bytes,), dtype=torch.uint8, device=dev
+        )
+        init_bvt33_decode_scratch(scratch, runner.layout)
+        for m in m_list:
+            gm = torch.Generator(device="cpu").manual_seed(54100 + m)
+            attn_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=dev, dtype=torch.bfloat16
+            )
+            resid_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=dev, dtype=torch.bfloat16
+            )
+            resid_out = torch.empty_like(resid_in)
+            out = _alloc_outputs(m, hidden_size, dev)
+            runner(
+                attn_out=attn_in,
+                resid_in=resid_in,
+                resid_out=resid_out,
+                w1_codes=bt["w1_codes"],
+                w1_offsets=bt["w1_offsets"],
+                w1_rates=bt["w1_rates"],
+                w1_scales=bt["w1_scales"],
+                w2_codes=bt["w2_codes"],
+                w2_offsets=bt["w2_offsets"],
+                w2_rates=bt["w2_rates"],
+                w2_scales=bt["w2_scales"],
+                lut_u16=bt["lut_u16"],
+                router_w=router_w,
+                correction_bias=correction_bias,
+                sh_gu_w=sh_gu_w,
+                sh_gu_s=sh_gu_s,
+                sh_down_w=sh_down_w,
+                sh_down_s=sh_down_s,
+                next_norm_w=(next_norm_w if ep_mode != EPILOGUE_POST_ONLY else None),
+                next_y_norm=(
+                    out["next_y_norm"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                next_y_fp8=(
+                    out["next_y_fp8"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                next_y_sf_rows=(
+                    out["next_y_sf_rows"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                next_y_sf_mma=(
+                    out["next_y_sf_mma"] if ep_mode != EPILOGUE_POST_ONLY else None
+                ),
+                scratch=scratch,
+                routed_scaling_factor=2.5,
+            )
+            torch.cuda.synchronize(dev)
+            ref = _full_bvt33_layer_fp32_reference(
+                attn_outs_all=[attn_in],
+                positions=None,
+                cos_sin=None,
+                wo_a_deq_all=None,
+                wo_b_deq_all=None,
+                bvt_tensors_all=[bt],
+                resid_in=resid_in,
+                attn_fn=None,
+                attn_scale=None,
+                attn_bias=None,
+                ffn_norm_w=None,
+                ffn_fn=None,
+                ffn_scale=None,
+                ffn_bias=None,
+                next_norm_w=next_norm_w,
+                router_w=router_w,
+                correction_bias=correction_bias,
+                num_valid_tokens=None,
+                sh_gu_deq_all=[sh_gu_deq],
+                sh_down_deq_all=[sh_down_deq],
+                hidden_size=hidden_size,
+                inter_local=inter_local,
+                local_groups=1,
+                rank_dim=1024,
+                group_width=4096,
+                top_k=top_k,
+                swiglu_limit=None,
+                routed_scaling_factor=2.5,
+                epilogue_mode=ep_mode,
+                ffn_only=True,
+                use_mhc=False,
+                max_tokens=max_tokens,
+            )
+            _assert_close_cos(
+                resid_out,
+                ref["resid_out"],
+                label=f"{label} M={m} resid_out",
+                min_cos=0.99999,
+            )
+            if ep_mode != EPILOGUE_POST_ONLY:
+                _assert_close_cos(
+                    out["next_y_norm"],
+                    ref["next_y_norm"],
+                    label=f"{label} M={m} next_y_norm",
+                    min_cos=0.99999,
+                )
+
+
+def _bvt_glm54_tp4_worker(rank: int, port: int, err_queue) -> None:
+    try:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        os.environ["MASTER_PORT"] = str(port)
+        torch.cuda.set_device(rank)
+        device = torch.device(f"cuda:{rank}")
+        dist.init_process_group(
+            backend="nccl",
+            rank=rank,
+            world_size=4,
+            timeout=timedelta(seconds=300),
+        )
+        pg = dist.group.WORLD
+        channel = PCIeOneshotAllReduce.from_process_group(
+            process_group=pg, device=device, max_size=8 * 1024 * 1024
+        )
+        peer_tbl, sig_tbl, shard_packs, region_packs, dev_slot, slot_bias = (
+            decode_channel_sentinel_params(channel, capturing=True)
+        )
+        hidden_size, inter_local, experts, top_k, shared_inter = 6144, 512, 256, 8, 512
+        max_tokens = 16
+        num_banks, bank_stride, ag_off = tile_ar_bank_geometry(
+            max_tokens, hidden_size, shard_packs, two_shot=False
+        )
+        if rank != 0:
+            dist.barrier()
+        runner = compile_bvt33_decode_layer(
+            rank,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            experts=experts,
+            top_k=top_k,
+            shared_inter=shared_inter,
+            world_size=4,
+            rank=rank,
+            max_tokens=max_tokens,
+            transport="oneshot",
+            mlp_transport="oneshot",
+            epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+            score_func="sigmoid",
+            renormalize=True,
+            has_correction_bias=True,
+            swiglu_limit=None,
+            device_slot_selection=dev_slot,
+            slot_bias=slot_bias,
+            num_banks=num_banks,
+            ffn_only=True,
+            use_mhc=False,
+        )
+        if rank == 0:
+            dist.barrier()
+
+        bt, _ = _make_synthetic_bvt33_weights(
+            experts=experts,
+            hidden_size=hidden_size,
+            inter_local=inter_local,
+            device=device,
+            seed=94000 + rank * 71,
+        )
+        g_shared = torch.Generator(device="cpu").manual_seed(94100)
+        router_w = (torch.randn((experts, hidden_size), generator=g_shared) * 0.05).to(
+            device=device, dtype=torch.bfloat16
+        )
+        correction_bias = (torch.randn((experts,), generator=g_shared) * 0.02).to(
+            device=device, dtype=torch.float32
+        )
+        next_norm_w = (1.0 + 0.1 * torch.randn((hidden_size,), generator=g_shared)).to(
+            device=device, dtype=torch.bfloat16
+        )
+        g_rank = torch.Generator(device="cpu").manual_seed(94200 + rank * 31)
+        sh_gu_w, sh_gu_s, sh_gu_deq = _quantize_mxfp8_linear_weight(
+            (torch.randn((2 * shared_inter, hidden_size), generator=g_rank) * 0.03).to(
+                device
+            )
+        )
+        sh_down_w, sh_down_s, sh_down_deq = _quantize_mxfp8_linear_weight(
+            (torch.randn((hidden_size, shared_inter), generator=g_rank) * 0.03).to(
+                device
+            )
+        )
+        scratch = torch.empty(
+            (runner.layout.total_bytes,), dtype=torch.uint8, device=device
+        )
+        init_bvt33_decode_scratch(scratch, runner.layout)
+
+        for m in (1, 4, 6, 16):
+            gm = torch.Generator(device="cpu").manual_seed(94300 + m)
+            attn_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=device, dtype=torch.bfloat16
+            )
+            resid_in = (torch.randn((m, hidden_size), generator=gm) * 0.25).to(
+                device=device, dtype=torch.bfloat16
+            )
+            resid_out = torch.empty_like(resid_in)
+            out = _alloc_outputs(m, hidden_size, device)
+
+            def _launch(stream=None):
+                runner(
+                    attn_out=attn_in,
+                    resid_in=resid_in,
+                    resid_out=resid_out,
+                    w1_codes=bt["w1_codes"],
+                    w1_offsets=bt["w1_offsets"],
+                    w1_rates=bt["w1_rates"],
+                    w1_scales=bt["w1_scales"],
+                    w2_codes=bt["w2_codes"],
+                    w2_offsets=bt["w2_offsets"],
+                    w2_rates=bt["w2_rates"],
+                    w2_scales=bt["w2_scales"],
+                    lut_u16=bt["lut_u16"],
+                    router_w=router_w,
+                    correction_bias=correction_bias,
+                    sh_gu_w=sh_gu_w,
+                    sh_gu_s=sh_gu_s,
+                    sh_down_w=sh_down_w,
+                    sh_down_s=sh_down_s,
+                    next_norm_w=next_norm_w,
+                    next_y_norm=out["next_y_norm"],
+                    next_y_fp8=out["next_y_fp8"],
+                    next_y_sf_rows=out["next_y_sf_rows"],
+                    next_y_sf_mma=out["next_y_sf_mma"],
+                    scratch=scratch,
+                    routed_scaling_factor=2.5,
+                    peer_table_address=int(peer_tbl),
+                    signal_table_address=int(sig_tbl),
+                    shard_packs=int(shard_packs),
+                    region_packs=int(region_packs),
+                    bank_stride_packs=int(bank_stride),
+                    ag_off_packs=int(ag_off),
+                    stream=stream,
+                )
+
+            _launch()
+            torch.cuda.synchronize(device)
+            dist.barrier()
+
+            all_res = [torch.empty_like(resid_out) for _ in range(4)]
+            all_yn = [torch.empty_like(out["next_y_norm"]) for _ in range(4)]
+            all_fp8 = [torch.empty_like(out["next_y_fp8"]) for _ in range(4)]
+            dist.all_gather(all_res, resid_out)
+            dist.all_gather(all_yn, out["next_y_norm"])
+            dist.all_gather(all_fp8, out["next_y_fp8"])
+            for r in range(1, 4):
+                assert torch.equal(
+                    all_res[0].view(torch.uint16), all_res[r].view(torch.uint16)
+                ), f"TP4 GLM54 M={m} resid_out rank 0 vs {r} mismatch"
+                assert torch.equal(
+                    all_yn[0].view(torch.uint16), all_yn[r].view(torch.uint16)
+                ), f"TP4 GLM54 M={m} next_y_norm rank 0 vs {r} mismatch"
+                assert torch.equal(all_fp8[0], all_fp8[r]), (
+                    f"TP4 GLM54 M={m} next_y_fp8 rank 0 vs {r} mismatch"
+                )
+
+            if m in (1, 6):
+                sh_gu_all = [torch.empty_like(sh_gu_deq) for _ in range(4)]
+                sh_dn_all = [torch.empty_like(sh_down_deq) for _ in range(4)]
+                dist.all_gather(sh_gu_all, sh_gu_deq)
+                dist.all_gather(sh_dn_all, sh_down_deq)
+                if rank == 0:
+                    bt_all = [bt] + [
+                        _make_synthetic_bvt33_weights(
+                            experts=experts,
+                            hidden_size=hidden_size,
+                            inter_local=inter_local,
+                            device=device,
+                            seed=94000 + r * 71,
+                        )[0]
+                        for r in range(1, 4)
+                    ]
+                    ref = _full_bvt33_layer_fp32_reference(
+                        attn_outs_all=[attn_in] * 4,
+                        positions=None,
+                        cos_sin=None,
+                        wo_a_deq_all=None,
+                        wo_b_deq_all=None,
+                        bvt_tensors_all=bt_all,
+                        resid_in=resid_in,
+                        attn_fn=None,
+                        attn_scale=None,
+                        attn_bias=None,
+                        ffn_norm_w=None,
+                        ffn_fn=None,
+                        ffn_scale=None,
+                        ffn_bias=None,
+                        next_norm_w=next_norm_w,
+                        router_w=router_w,
+                        correction_bias=correction_bias,
+                        num_valid_tokens=None,
+                        sh_gu_deq_all=sh_gu_all,
+                        sh_down_deq_all=sh_dn_all,
+                        hidden_size=hidden_size,
+                        inter_local=inter_local,
+                        local_groups=1,
+                        rank_dim=1024,
+                        group_width=4096,
+                        top_k=top_k,
+                        swiglu_limit=None,
+                        routed_scaling_factor=2.5,
+                        epilogue_mode=EPILOGUE_FUSED_NEXT_PRE_ATTN,
+                        ffn_only=True,
+                        use_mhc=False,
+                        max_tokens=max_tokens,
+                    )
+                    _assert_close_cos(
+                        resid_out,
+                        ref["resid_out"],
+                        label=f"TP4 GLM54 M={m} resid_out",
+                        min_cos=0.9999,
+                    )
+                    _assert_close_cos(
+                        out["next_y_norm"],
+                        ref["next_y_norm"],
+                        label=f"TP4 GLM54 M={m} next_y_norm",
+                        min_cos=0.9999,
+                    )
+                dist.barrier()
+
+            if m == 6:
+                stream = torch.cuda.Stream(device=device)
+                exp_res = resid_out.view(torch.uint16).clone()
+                exp_yn = out["next_y_norm"].view(torch.uint16).clone()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.stream(stream):
+                    with torch.cuda.graph(graph, stream=stream):
+                        _launch(stream=stream)
+                stream.synchronize()
+                dist.barrier()
+                for _ in range(50):
+                    with torch.cuda.stream(stream):
+                        graph.replay()
+                stream.synchronize()
+                dist.barrier()
+                assert torch.equal(resid_out.view(torch.uint16), exp_res), (
+                    "TP4 GLM54 M=6 CUDA-graph 50-iter replay drift in resid_out"
+                )
+                assert torch.equal(out["next_y_norm"].view(torch.uint16), exp_yn), (
+                    "TP4 GLM54 M=6 CUDA-graph 50-iter replay drift in next_y_norm"
+                )
+
+        channel.close()
+        dist.destroy_process_group()
+    except BaseException:  # pragma: no cover
+        import traceback
+
+        err_queue.put((rank, traceback.format_exc()))
+        raise
+
+
+def test_bvt_decode_ffn_no_mhc_glm54_tp4_p2p_cuda():
+    """Real 4-GPU TP=4 P2P parity & CUDA-graph test for GLM-5.4 BvtDecodeFfnKernel (use_mhc=False)."""
+    _require_sm120(4)
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    port = _free_port()
+    try:
+        mp.spawn(_bvt_glm54_tp4_worker, args=(port, q), nprocs=4, join=True)
+    except Exception:
+        while not q.empty():
+            r, tb = q.get()
+            print(f"\n--- Worker rank {r} traceback ---\n{tb}")
+        raise

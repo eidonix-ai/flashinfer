@@ -218,6 +218,7 @@ def _bvt33_compile_kwargs(
         "slot_bias": slot_bias,
         "num_banks": num_banks,
         "ffn_only": query.backend == "bvt33_ffn",
+        "use_mhc": query.use_mhc,
         "use_pdl": config.use_pdl,
     }
 

@@ -1075,163 +1075,192 @@ def mhc_post_update_contract_tile_warp(
     write_stream_mean: cutlass.Constexpr[bool] = False,
     has_token_scale: cutlass.Constexpr[bool] = False,
     store_y_pre: cutlass.Constexpr[bool] = True,
+    use_mhc: cutlass.Constexpr[bool] = True,
 ) -> tuple[Uint32, Uint32, Uint32, Uint32]:
-    """Update one 256-col tile of the 4-stream mHC residual + contract/collapse.
+    """Update one 256-col tile of the residual + contract/collapse.
 
-    Executes across one 32-lane warp (each lane owns 8 contiguous BF16 elements =
-    16 bytes). Matches ``ClusterMhcPostYNorm`` bit-for-bit, including exact
-    transposed ``comb[j, i]`` indexing and intermediate BF16 rounding seams.
+    When ``use_mhc=True`` (default), updates the 4-stream mHC residual matching
+    ``ClusterMhcPostYNorm`` bit-for-bit, including exact transposed ``comb[j, i]``
+    indexing and intermediate BF16 rounding seams. When ``use_mhc=False``, updates
+    a standard single-stream ``[M, H]`` BF16 residual (``resid_out = resid_in + x``)
+    and optionally feeds the fused next-layer RMSNorm epilogue.
     """
-    row4 = Int64(row) * Int64(4)
-    cv = (
-        Float32(comb_t[Int64(row) * Int64(16) + Int64(lane)])
-        if lane < Int32(16)
-        else Float32(0.0)
-    )
-    pv = Float32(post_t[row4 + Int64(lane)]) if lane < Int32(4) else Float32(0.0)
-    c00 = Float32(cute.arch.shuffle_sync(cv, Int32(0)))
-    c01 = Float32(cute.arch.shuffle_sync(cv, Int32(4)))
-    c02 = Float32(cute.arch.shuffle_sync(cv, Int32(8)))
-    c03 = Float32(cute.arch.shuffle_sync(cv, Int32(12)))
-    c10 = Float32(cute.arch.shuffle_sync(cv, Int32(1)))
-    c11 = Float32(cute.arch.shuffle_sync(cv, Int32(5)))
-    c12 = Float32(cute.arch.shuffle_sync(cv, Int32(9)))
-    c13 = Float32(cute.arch.shuffle_sync(cv, Int32(13)))
-    c20 = Float32(cute.arch.shuffle_sync(cv, Int32(2)))
-    c21 = Float32(cute.arch.shuffle_sync(cv, Int32(6)))
-    c22 = Float32(cute.arch.shuffle_sync(cv, Int32(10)))
-    c23 = Float32(cute.arch.shuffle_sync(cv, Int32(14)))
-    c30 = Float32(cute.arch.shuffle_sync(cv, Int32(3)))
-    c31 = Float32(cute.arch.shuffle_sync(cv, Int32(7)))
-    c32 = Float32(cute.arch.shuffle_sync(cv, Int32(11)))
-    c33 = Float32(cute.arch.shuffle_sync(cv, Int32(15)))
-    p0 = Float32(cute.arch.shuffle_sync(pv, Int32(0)))
-    p1 = Float32(cute.arch.shuffle_sync(pv, Int32(1)))
-    p2 = Float32(cute.arch.shuffle_sync(pv, Int32(2)))
-    p3 = Float32(cute.arch.shuffle_sync(pv, Int32(3)))
-
-    in0 = Float32(1.0)
-    in1 = Float32(1.0)
-    in2 = Float32(1.0)
-    in3 = Float32(1.0)
-    if const_expr(epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN):
-        iv = Float32(pre_mix_t[row4 + Int64(lane)]) if lane < Int32(4) else Float32(0.0)
-        in0 = Float32(cute.arch.shuffle_sync(iv, Int32(0)))
-        in1 = Float32(cute.arch.shuffle_sync(iv, Int32(1)))
-        in2 = Float32(cute.arch.shuffle_sync(iv, Int32(2)))
-        in3 = Float32(cute.arch.shuffle_sync(iv, Int32(3)))
-
     t_scale = Float32(1.0)
     if const_expr(has_token_scale):
         t_scale = Float32(token_scale_t[Int64(row)])
 
     row_bytes = Int64(hidden_size * 2)
-    res_in_base = Int64(resid_in_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
-    res_out_base = Int64(resid_out_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
     boff = Int64(tile_t * TILE_PACKS + lane) * Int64(16)
-
-    rw0 = ld_global_v4_u32(res_in_base + Int64(0) * row_bytes + boff)
-    rw1 = ld_global_v4_u32(res_in_base + Int64(1) * row_bytes + boff)
-    rw2 = ld_global_v4_u32(res_in_base + Int64(2) * row_bytes + boff)
-    rw3 = ld_global_v4_u32(res_in_base + Int64(3) * row_bytes + boff)
     xws = (xw0, xw1, xw2, xw3)
 
-    o0 = cute.make_rmem_tensor((4,), Uint32)
-    o1 = cute.make_rmem_tensor((4,), Uint32)
-    o2 = cute.make_rmem_tensor((4,), Uint32)
-    o3 = cute.make_rmem_tensor((4,), Uint32)
     yw = cute.make_rmem_tensor((4,), Uint32)
     for wd_i in cutlass.range_constexpr(4):
         yw[wd_i] = Uint32(0)
-    mw = cute.make_rmem_tensor((4,), Uint32)
     sq_y = Float32(0.0)
 
-    for wd in cutlass.range_constexpr(4):
-        r0_lo, r0_hi = unpack_bf16x2(rw0[wd])
-        r1_lo, r1_hi = unpack_bf16x2(rw1[wd])
-        r2_lo, r2_hi = unpack_bf16x2(rw2[wd])
-        r3_lo, r3_hi = unpack_bf16x2(rw3[wd])
-        xv_lo, xv_hi = unpack_bf16x2(xws[wd])
-        if const_expr(has_token_scale):
-            xv_lo = Float32((xv_lo * t_scale).to(BFloat16))
-            xv_hi = Float32((xv_hi * t_scale).to(BFloat16))
-        b0_lo = (p0 * xv_lo + c00 * r0_lo + c01 * r1_lo + c02 * r2_lo + c03 * r3_lo).to(
-            BFloat16
+    if const_expr(not use_mhc):
+        res_in_base = Int64(resid_in_ptr.toint()) + Int64(row) * row_bytes
+        res_out_base = Int64(resid_out_ptr.toint()) + Int64(row) * row_bytes
+        rw0 = ld_global_v4_u32(res_in_base + boff)
+        o0 = cute.make_rmem_tensor((4,), Uint32)
+        for wd in cutlass.range_constexpr(4):
+            r0_lo, r0_hi = unpack_bf16x2(rw0[wd])
+            xv_lo, xv_hi = unpack_bf16x2(xws[wd])
+            if const_expr(has_token_scale):
+                xv_lo = Float32((xv_lo * t_scale).to(BFloat16))
+                xv_hi = Float32((xv_hi * t_scale).to(BFloat16))
+            b0_lo = (r0_lo + xv_lo).to(BFloat16)
+            b0_hi = (r0_hi + xv_hi).to(BFloat16)
+            yl, yh = Float32(b0_lo), Float32(b0_hi)
+            o0[wd] = pack_f32x2_to_bfloat2(yl, yh)
+            if const_expr(epilogue_mode != EPILOGUE_POST_ONLY):
+                sq_y = sq_y + yl * yl + yh * yh
+                yw[wd] = o0[wd]
+        st_global_v4_u32(res_out_base + boff, o0[0], o0[1], o0[2], o0[3])
+    else:
+        row4 = Int64(row) * Int64(4)
+        cv = (
+            Float32(comb_t[Int64(row) * Int64(16) + Int64(lane)])
+            if lane < Int32(16)
+            else Float32(0.0)
         )
-        b0_hi = (p0 * xv_hi + c00 * r0_hi + c01 * r1_hi + c02 * r2_hi + c03 * r3_hi).to(
-            BFloat16
-        )
-        b1_lo = (p1 * xv_lo + c10 * r0_lo + c11 * r1_lo + c12 * r2_lo + c13 * r3_lo).to(
-            BFloat16
-        )
-        b1_hi = (p1 * xv_hi + c10 * r0_hi + c11 * r1_hi + c12 * r2_hi + c13 * r3_hi).to(
-            BFloat16
-        )
-        b2_lo = (p2 * xv_lo + c20 * r0_lo + c21 * r1_lo + c22 * r2_lo + c23 * r3_lo).to(
-            BFloat16
-        )
-        b2_hi = (p2 * xv_hi + c20 * r0_hi + c21 * r1_hi + c22 * r2_hi + c23 * r3_hi).to(
-            BFloat16
-        )
-        b3_lo = (p3 * xv_lo + c30 * r0_lo + c31 * r1_lo + c32 * r2_lo + c33 * r3_lo).to(
-            BFloat16
-        )
-        b3_hi = (p3 * xv_hi + c30 * r0_hi + c31 * r1_hi + c32 * r2_hi + c33 * r3_hi).to(
-            BFloat16
-        )
-        r0_lo, r0_hi = Float32(b0_lo), Float32(b0_hi)
-        r1_lo, r1_hi = Float32(b1_lo), Float32(b1_hi)
-        r2_lo, r2_hi = Float32(b2_lo), Float32(b2_hi)
-        r3_lo, r3_hi = Float32(b3_lo), Float32(b3_hi)
-        o0[wd] = pack_f32x2_to_bfloat2(r0_lo, r0_hi)
-        o1[wd] = pack_f32x2_to_bfloat2(r1_lo, r1_hi)
-        o2[wd] = pack_f32x2_to_bfloat2(r2_lo, r2_hi)
-        o3[wd] = pack_f32x2_to_bfloat2(r3_lo, r3_hi)
+        pv = Float32(post_t[row4 + Int64(lane)]) if lane < Int32(4) else Float32(0.0)
+        c00 = Float32(cute.arch.shuffle_sync(cv, Int32(0)))
+        c01 = Float32(cute.arch.shuffle_sync(cv, Int32(4)))
+        c02 = Float32(cute.arch.shuffle_sync(cv, Int32(8)))
+        c03 = Float32(cute.arch.shuffle_sync(cv, Int32(12)))
+        c10 = Float32(cute.arch.shuffle_sync(cv, Int32(1)))
+        c11 = Float32(cute.arch.shuffle_sync(cv, Int32(5)))
+        c12 = Float32(cute.arch.shuffle_sync(cv, Int32(9)))
+        c13 = Float32(cute.arch.shuffle_sync(cv, Int32(13)))
+        c20 = Float32(cute.arch.shuffle_sync(cv, Int32(2)))
+        c21 = Float32(cute.arch.shuffle_sync(cv, Int32(6)))
+        c22 = Float32(cute.arch.shuffle_sync(cv, Int32(10)))
+        c23 = Float32(cute.arch.shuffle_sync(cv, Int32(14)))
+        c30 = Float32(cute.arch.shuffle_sync(cv, Int32(3)))
+        c31 = Float32(cute.arch.shuffle_sync(cv, Int32(7)))
+        c32 = Float32(cute.arch.shuffle_sync(cv, Int32(11)))
+        c33 = Float32(cute.arch.shuffle_sync(cv, Int32(15)))
+        p0 = Float32(cute.arch.shuffle_sync(pv, Int32(0)))
+        p1 = Float32(cute.arch.shuffle_sync(pv, Int32(1)))
+        p2 = Float32(cute.arch.shuffle_sync(pv, Int32(2)))
+        p3 = Float32(cute.arch.shuffle_sync(pv, Int32(3)))
 
-        if const_expr(write_stream_mean):
-            ml = Float32(0.25) * (r0_lo + r1_lo + r2_lo + r3_lo)
-            mh = Float32(0.25) * (r0_hi + r1_hi + r2_hi + r3_hi)
-            mw[wd] = pack_f32x2_to_bfloat2(ml, mh)
-
+        in0 = Float32(1.0)
+        in1 = Float32(1.0)
+        in2 = Float32(1.0)
+        in3 = Float32(1.0)
         if const_expr(epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN):
-            yb_lo = _contract_four(in0, in1, in2, in3, r0_lo, r1_lo, r2_lo, r3_lo).to(
-                BFloat16
+            iv = (
+                Float32(pre_mix_t[row4 + Int64(lane)])
+                if lane < Int32(4)
+                else Float32(0.0)
             )
-            yb_hi = _contract_four(in0, in1, in2, in3, r0_hi, r1_hi, r2_hi, r3_hi).to(
-                BFloat16
-            )
-            yl, yh = Float32(yb_lo), Float32(yb_hi)
-            sq_y = sq_y + yl * yl + yh * yh
-            yw[wd] = pack_f32x2_to_bfloat2(yl, yh)
-        elif const_expr(
-            epilogue_mode
-            in (
-                EPILOGUE_COLLAPSE_FINAL_NORM,
-                EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
-            )
-        ):
-            # Final layer collapse is exact sum of all 4 streams (NOT mean).
-            yb_lo = (r0_lo + r1_lo + r2_lo + r3_lo).to(BFloat16)
-            yb_hi = (r0_hi + r1_hi + r2_hi + r3_hi).to(BFloat16)
-            yl, yh = Float32(yb_lo), Float32(yb_hi)
-            sq_y = sq_y + yl * yl + yh * yh
-            yw[wd] = pack_f32x2_to_bfloat2(yl, yh)
+            in0 = Float32(cute.arch.shuffle_sync(iv, Int32(0)))
+            in1 = Float32(cute.arch.shuffle_sync(iv, Int32(1)))
+            in2 = Float32(cute.arch.shuffle_sync(iv, Int32(2)))
+            in3 = Float32(cute.arch.shuffle_sync(iv, Int32(3)))
 
-    st_global_v4_u32(
-        res_out_base + Int64(0) * row_bytes + boff, o0[0], o0[1], o0[2], o0[3]
-    )
-    st_global_v4_u32(
-        res_out_base + Int64(1) * row_bytes + boff, o1[0], o1[1], o1[2], o1[3]
-    )
-    st_global_v4_u32(
-        res_out_base + Int64(2) * row_bytes + boff, o2[0], o2[1], o2[2], o2[3]
-    )
-    st_global_v4_u32(
-        res_out_base + Int64(3) * row_bytes + boff, o3[0], o3[1], o3[2], o3[3]
-    )
-    if const_expr(write_stream_mean):
-        mean_base = Int64(stream_mean_ptr.toint()) + Int64(row) * row_bytes
-        st_global_v4_u32(mean_base + boff, mw[0], mw[1], mw[2], mw[3])
+        res_in_base = Int64(resid_in_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
+        res_out_base = Int64(resid_out_ptr.toint()) + Int64(row) * Int64(4) * row_bytes
+
+        rw0 = ld_global_v4_u32(res_in_base + Int64(0) * row_bytes + boff)
+        rw1 = ld_global_v4_u32(res_in_base + Int64(1) * row_bytes + boff)
+        rw2 = ld_global_v4_u32(res_in_base + Int64(2) * row_bytes + boff)
+        rw3 = ld_global_v4_u32(res_in_base + Int64(3) * row_bytes + boff)
+
+        o0 = cute.make_rmem_tensor((4,), Uint32)
+        o1 = cute.make_rmem_tensor((4,), Uint32)
+        o2 = cute.make_rmem_tensor((4,), Uint32)
+        o3 = cute.make_rmem_tensor((4,), Uint32)
+        mw = cute.make_rmem_tensor((4,), Uint32)
+
+        for wd in cutlass.range_constexpr(4):
+            r0_lo, r0_hi = unpack_bf16x2(rw0[wd])
+            r1_lo, r1_hi = unpack_bf16x2(rw1[wd])
+            r2_lo, r2_hi = unpack_bf16x2(rw2[wd])
+            r3_lo, r3_hi = unpack_bf16x2(rw3[wd])
+            xv_lo, xv_hi = unpack_bf16x2(xws[wd])
+            if const_expr(has_token_scale):
+                xv_lo = Float32((xv_lo * t_scale).to(BFloat16))
+                xv_hi = Float32((xv_hi * t_scale).to(BFloat16))
+            b0_lo = (
+                p0 * xv_lo + c00 * r0_lo + c01 * r1_lo + c02 * r2_lo + c03 * r3_lo
+            ).to(BFloat16)
+            b0_hi = (
+                p0 * xv_hi + c00 * r0_hi + c01 * r1_hi + c02 * r2_hi + c03 * r3_hi
+            ).to(BFloat16)
+            b1_lo = (
+                p1 * xv_lo + c10 * r0_lo + c11 * r1_lo + c12 * r2_lo + c13 * r3_lo
+            ).to(BFloat16)
+            b1_hi = (
+                p1 * xv_hi + c10 * r0_hi + c11 * r1_hi + c12 * r2_hi + c13 * r3_hi
+            ).to(BFloat16)
+            b2_lo = (
+                p2 * xv_lo + c20 * r0_lo + c21 * r1_lo + c22 * r2_lo + c23 * r3_lo
+            ).to(BFloat16)
+            b2_hi = (
+                p2 * xv_hi + c20 * r0_hi + c21 * r1_hi + c22 * r2_hi + c23 * r3_hi
+            ).to(BFloat16)
+            b3_lo = (
+                p3 * xv_lo + c30 * r0_lo + c31 * r1_lo + c32 * r2_lo + c33 * r3_lo
+            ).to(BFloat16)
+            b3_hi = (
+                p3 * xv_hi + c30 * r0_hi + c31 * r1_hi + c32 * r2_hi + c33 * r3_hi
+            ).to(BFloat16)
+            r0_lo, r0_hi = Float32(b0_lo), Float32(b0_hi)
+            r1_lo, r1_hi = Float32(b1_lo), Float32(b1_hi)
+            r2_lo, r2_hi = Float32(b2_lo), Float32(b2_hi)
+            r3_lo, r3_hi = Float32(b3_lo), Float32(b3_hi)
+            o0[wd] = pack_f32x2_to_bfloat2(r0_lo, r0_hi)
+            o1[wd] = pack_f32x2_to_bfloat2(r1_lo, r1_hi)
+            o2[wd] = pack_f32x2_to_bfloat2(r2_lo, r2_hi)
+            o3[wd] = pack_f32x2_to_bfloat2(r3_lo, r3_hi)
+
+            if const_expr(write_stream_mean):
+                ml = Float32(0.25) * (r0_lo + r1_lo + r2_lo + r3_lo)
+                mh = Float32(0.25) * (r0_hi + r1_hi + r2_hi + r3_hi)
+                mw[wd] = pack_f32x2_to_bfloat2(ml, mh)
+
+            if const_expr(epilogue_mode == EPILOGUE_FUSED_NEXT_PRE_ATTN):
+                yb_lo = _contract_four(
+                    in0, in1, in2, in3, r0_lo, r1_lo, r2_lo, r3_lo
+                ).to(BFloat16)
+                yb_hi = _contract_four(
+                    in0, in1, in2, in3, r0_hi, r1_hi, r2_hi, r3_hi
+                ).to(BFloat16)
+                yl, yh = Float32(yb_lo), Float32(yb_hi)
+                sq_y = sq_y + yl * yl + yh * yh
+                yw[wd] = pack_f32x2_to_bfloat2(yl, yh)
+            elif const_expr(
+                epilogue_mode
+                in (
+                    EPILOGUE_COLLAPSE_FINAL_NORM,
+                    EPILOGUE_COLLAPSE_FINAL_NORM_WITH_UNNORMED,
+                )
+            ):
+                # Final layer collapse is exact sum of all 4 streams (NOT mean).
+                yb_lo = (r0_lo + r1_lo + r2_lo + r3_lo).to(BFloat16)
+                yb_hi = (r0_hi + r1_hi + r2_hi + r3_hi).to(BFloat16)
+                yl, yh = Float32(yb_lo), Float32(yb_hi)
+                sq_y = sq_y + yl * yl + yh * yh
+                yw[wd] = pack_f32x2_to_bfloat2(yl, yh)
+
+        st_global_v4_u32(
+            res_out_base + Int64(0) * row_bytes + boff, o0[0], o0[1], o0[2], o0[3]
+        )
+        st_global_v4_u32(
+            res_out_base + Int64(1) * row_bytes + boff, o1[0], o1[1], o1[2], o1[3]
+        )
+        st_global_v4_u32(
+            res_out_base + Int64(2) * row_bytes + boff, o2[0], o2[1], o2[2], o2[3]
+        )
+        st_global_v4_u32(
+            res_out_base + Int64(3) * row_bytes + boff, o3[0], o3[1], o3[2], o3[3]
+        )
+        if const_expr(write_stream_mean):
+            mean_base = Int64(stream_mean_ptr.toint()) + Int64(row) * row_bytes
+            st_global_v4_u32(mean_base + boff, mw[0], mw[1], mw[2], mw[3])
 
     if const_expr(epilogue_mode != EPILOGUE_POST_ONLY):
         if const_expr(store_y_pre):
