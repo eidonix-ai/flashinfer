@@ -1619,6 +1619,7 @@ def rmsnorm_bvt_mxfp8_tile_warp(
             max_abs = fmax_f32(max_abs, fabs_f32(vals_f[e]))
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+        max_abs = fmax_f32(max_abs, Float32(1e-4))
         _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
         if max_abs == Float32(0.0):
             scale_byte = Uint32(127)
