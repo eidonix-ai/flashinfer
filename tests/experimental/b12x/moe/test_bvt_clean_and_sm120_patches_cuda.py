@@ -4,7 +4,7 @@
 
 Verifies:
 1. Canonical ``b12x.moe._shared.p8.bvt`` and ``b12x.decode._bvt_layer`` / ``b12x.decode`` exports
-   alongside backward-compatible ``bvt33`` and ``_bvt33_layer`` re-export shims.
+   with zero legacy shim modules or aliases.
 2. ``BvtWsFc2M128Kernel`` direct BF16 atomic reduction (``red.add.noftz.v4.bf16x2``) parity across
    single-plane ``hash_msb_d2`` (4096-entry one-pass and 8192-entry two-pass epilogues), mixed
    dual-plane ``4.10 bpw`` (separate W1/W2 LUTs and sign-XOR modes), and high-rate ``R550``/``R600``
@@ -31,10 +31,11 @@ def _is_sm12x() -> bool:
     return major == 12
 
 
-def test_bvt_canonical_exports_and_bvt33_compat_shims() -> None:
+def test_bvt_canonical_exports_and_no_legacy_shims() -> None:
+    import importlib
+
     import b12x.decode as b12x_decode
     import b12x.decode._bvt_layer as bvt_layer
-    import b12x.decode._bvt33_layer as bvt33_layer
     import b12x.moe._shared.p8.bvt as bvt_pkg
     import b12x.moe._shared.p8.bvt.kernels_decode as bvt_dec
     import b12x.moe._shared.p8.bvt.kernels_prefill as bvt_pre
@@ -42,55 +43,47 @@ def test_bvt_canonical_exports_and_bvt33_compat_shims() -> None:
     import b12x.moe._shared.p8.bvt.ops as bvt_ops
     import b12x.moe._shared.p8.bvt.runtime as bvt_rt
     import b12x.moe._shared.p8.bvt.tuning as bvt_tun
-    import b12x.moe._shared.p8.bvt33 as bvt33_pkg
-    import b12x.moe._shared.p8.bvt33.kernels_decode as bvt33_dec
-    import b12x.moe._shared.p8.bvt33.kernels_prefill as bvt33_pre
-    import b12x.moe._shared.p8.bvt33.lut as bvt33_lut
-    import b12x.moe._shared.p8.bvt33.ops as bvt33_ops
-    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt
-    import b12x.moe._shared.p8.bvt33.tuning as bvt33_tun
     from b12x.moe.fused_moe import trellismx_p8
 
-    # Leaf shim modules alias the exact canonical module object so monkeypatches stay unified.
-    assert bvt33_lut is bvt_lut
-    assert bvt33_ops is bvt_ops
-    assert bvt33_dec is bvt_dec
-    assert bvt33_pre is bvt_pre
-    assert bvt33_rt is bvt_rt
-    assert bvt33_tun is bvt_tun
-    assert bvt33_layer is bvt_layer
+    # Legacy compatibility shim modules are completely absent.
+    legacy_mod_prefix = "bvt" + "33"
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(f"b12x.moe._shared.p8.{legacy_mod_prefix}")
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module(f"b12x.decode._{legacy_mod_prefix}_layer")
 
-    # Canonical package exports and BVT33 aliases point to identical objects.
-    assert bvt_pkg.BvtNativeTPMoE is bvt_rt.Bvt33Pair8kNativeTPMoE
-    assert bvt33_pkg.Bvt33Pair8kNativeTPMoE is bvt_pkg.BvtNativeTPMoE
-    assert bvt_pkg.BvtWsFc1M128SiluKernel is bvt_pre.Bvt33WsFc1M128SiluKernel
-    assert bvt_pkg.BvtWsFc2M128Kernel is bvt_pre.Bvt33WsFc2M128Kernel
-    assert bvt_pkg.BvtZeroBf16Kernel is bvt_pre.Bvt33ZeroBf16Kernel
-    assert bvt_pkg.BvtDecW1N16FusedSiluKernel is bvt_dec.Bvt33DecW1N16FusedSiluKernel
-    assert bvt_pkg.BvtDecW2FusedH128Kernel is bvt_dec.Bvt33DecW2FusedH128Kernel
-    assert bvt_pkg.BVT_TUNING is bvt_tun.BVT33_TUNING
-    assert bvt_pkg.BvtLaunchConfig is bvt_tun.Bvt33LaunchConfig
-    assert bvt_pkg.BvtQuery is bvt_tun.Bvt33Query
-    assert bvt_pkg.compile_bvt_programs is bvt_rt.compile_bvt33_programs
+    # Canonical package exports point directly to canonical implementations.
+    assert bvt_pkg.BvtNativeTPMoE is bvt_rt.BvtNativeTPMoE
+    assert bvt_pkg.BvtWsFc1M128SiluKernel is bvt_pre.BvtWsFc1M128SiluKernel
+    assert bvt_pkg.BvtWsFc2M128Kernel is bvt_pre.BvtWsFc2M128Kernel
+    assert bvt_pkg.BvtZeroBf16Kernel is bvt_pre.BvtZeroBf16Kernel
+    assert bvt_pkg.BvtDecW1N16FusedSiluKernel is bvt_dec.BvtDecW1N16FusedSiluKernel
+    assert bvt_pkg.BvtDecW2FusedH128Kernel is bvt_dec.BvtDecW2FusedH128Kernel
+    assert bvt_pkg.BVT_TUNING is bvt_tun.BVT_TUNING
+    assert bvt_pkg.BvtLaunchConfig is bvt_tun.BvtLaunchConfig
+    assert bvt_pkg.BvtQuery is bvt_tun.BvtQuery
+    assert bvt_pkg.compile_bvt_programs is bvt_rt.compile_bvt_programs
     assert bvt_rt.BVT_PROGRAM_FACTORY.startswith("b12x.moe._shared.p8.bvt.runtime:")
     assert trellismx_p8.BVT_TUNING is bvt_tun.BVT_TUNING
     assert trellismx_p8.BvtLaunchConfig is bvt_tun.BvtLaunchConfig
+    assert bvt_lut.CODEC_CONTRACT_PAIR_E4M3_V1 == "bvt_pair_e4m3_v1"
+    assert hasattr(bvt_ops, "bvt_load_codebook_smem_v4_n")
 
-    # Decode package canonical exports and BVT33 aliases.
-    assert b12x_decode.BvtDecodeLayerKernel is bvt_layer.Bvt33DecodeLayerKernel
-    assert b12x_decode.BvtDecodeFfnKernel is bvt_layer.Bvt33DecodeFfnKernel
-    assert b12x_decode.BvtDecodeScratchLayout is bvt_layer.Bvt33DecodeScratchLayout
-    assert b12x_decode.compile_bvt_decode_layer is bvt_layer.compile_bvt33_decode_layer
-    assert b12x_decode.init_bvt_decode_scratch is bvt_layer.init_bvt33_decode_scratch
+    # Decode package canonical exports (zero legacy aliases).
+    assert b12x_decode.BvtDecodeLayerKernel is bvt_layer.BvtDecodeLayerKernel
+    assert b12x_decode.BvtDecodeFfnKernel is bvt_layer.BvtDecodeFfnKernel
+    assert b12x_decode.BvtDecodeScratchLayout is bvt_layer.BvtDecodeScratchLayout
+    assert b12x_decode.compile_bvt_decode_layer is bvt_layer.compile_bvt_decode_layer
+    assert b12x_decode.init_bvt_decode_scratch is bvt_layer.init_bvt_decode_scratch
     assert (
         b12x_decode.compute_bvt_decode_scratch_layout
-        is bvt_layer.compute_bvt33_decode_scratch_layout
+        is bvt_layer.compute_bvt_decode_scratch_layout
     )
-    assert (
-        b12x_decode.bvt_decode_split_k_params is bvt_layer.bvt33_decode_split_k_params
-    )
-    assert b12x_decode.run_bvt_decode_layer is b12x_decode.run_bvt33_decode_layer
+    assert b12x_decode.bvt_decode_split_k_params is bvt_layer.bvt_decode_split_k_params
+    assert callable(b12x_decode.run_bvt_decode_layer)
     assert b12x_decode.SUPPORTS_PERSISTENT_BVT_DECODE is True
+    assert not hasattr(b12x_decode, f"run_{legacy_mod_prefix}_decode_layer")
+    assert not hasattr(bvt_pkg, f"Bvt{legacy_mod_prefix[3:]}Pair8kNativeTPMoE")
 
     # Pure-CuTeDSL invariant on canonical bvt/ directory.
     bvt_dir = (
@@ -98,6 +91,7 @@ def test_bvt_canonical_exports_and_bvt33_compat_shims() -> None:
         / "flashinfer/experimental/b12x/moe/_shared/p8/bvt"
     )
     assert bvt_dir.is_dir()
+    assert not (bvt_dir.parent / legacy_mod_prefix).exists()
     for p in bvt_dir.iterdir():
         assert p.suffix not in (".cu", ".cuh", ".so", ".cpp", ".o")
         if p.suffix == ".py":

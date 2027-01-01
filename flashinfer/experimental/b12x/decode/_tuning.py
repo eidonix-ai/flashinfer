@@ -14,9 +14,7 @@ from ._tile_ar import _SUPPORTED_WIRE_MODES, resolve_tile_ar_transport
 class DecodeLayerQuery:
     """Immutable specialization query for persistent SM120 post-attention decode."""
 
-    backend: str = (
-        "w4a8"  # "w4a8" | "w4a8_ffn" | "trellismx_p8" | "bvt33" | "bvt33_ffn"
-    )
+    backend: str = "w4a8"  # "w4a8" | "w4a8_ffn" | "trellismx_p8" | "bvt" | "bvt_ffn"
     hidden_size: int = 5120
     inter_local: int = 576
     experts: int = 384
@@ -82,7 +80,7 @@ def _default_config(query: DecodeLayerQuery, _device=None) -> DecodeLayerConfig:
     transport, _ = resolve_tile_ar_transport(
         query.max_tokens,
         query.world_size,
-        kind=("mlp" if query.backend in ("w4a8_ffn", "bvt33_ffn") else "attn"),
+        kind=("mlp" if query.backend in ("w4a8_ffn", "bvt_ffn") else "attn"),
     )
     return DecodeLayerConfig(
         transport=transport,
@@ -114,10 +112,10 @@ from ._tile_ar import validate_decode_geometry  # noqa: E402
 def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
     if not isinstance(query, DecodeLayerQuery):
         raise TypeError("query must be DecodeLayerQuery")
-    if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8", "bvt33", "bvt33_ffn"):
+    if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8", "bvt", "bvt_ffn"):
         raise ValueError(
             "DecodeLayerQuery requires concrete backend in "
-            f"('w4a8', 'w4a8_ffn', 'trellismx_p8', 'bvt33', 'bvt33_ffn'), got {query.backend!r}"
+            f"('w4a8', 'w4a8_ffn', 'trellismx_p8', 'bvt', 'bvt_ffn'), got {query.backend!r}"
         )
     if isinstance(query.rank, bool) or not isinstance(query.rank, int):
         raise ValueError(
@@ -127,9 +125,9 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         raise ValueError(
             f"invalid wire_mode {query.wire_mode!r}; expected one of {_SUPPORTED_WIRE_MODES}"
         )
-    if not query.use_mhc and query.backend != "bvt33_ffn":
+    if not query.use_mhc and query.backend != "bvt_ffn":
         raise ValueError(
-            f"DecodeLayerQuery use_mhc=False requires backend='bvt33_ffn', got {query.backend!r}"
+            f"DecodeLayerQuery use_mhc=False requires backend='bvt_ffn', got {query.backend!r}"
         )
     validate_decode_geometry(
         backend=query.backend,

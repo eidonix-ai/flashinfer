@@ -87,21 +87,21 @@ from b12x.moe._shared.p8.bvt.ops import (
     b33_ue8m0_to_f32,
     dual2_plane_params,
     is_dual2_rate,
-    bvt33_dot_h2x4_pair8k,
-    bvt33_extract_ks_half_pair8k_const,
-    bvt33_extract_ks_pair8k_const,
-    bvt33_load_codebook_smem_v4_n,
-    bvt33_load_raw_const,
-    bvt33_load_raw_half_const,
-    bvt33_dot_4x32_h2x4_ni,
-    bvt33_load_slice_4x32_const,
-    bvt33_dot_n32k64_h2x4_ni,
-    bvt33_halo_n32k64_const,
-    bvt33_ldg_n32k64_raw,
-    bvt33_load_n32k64_const,
-    bvt33_unpack_4x32_qmma_ni,
-    bvt33_unpack_n32k64_qmma_ni,
-    bvt33_unpack_qmma_pair8k,
+    bvt_dot_h2x4_pair8k,
+    bvt_extract_ks_half_pair8k_const,
+    bvt_extract_ks_pair8k_const,
+    bvt_load_codebook_smem_v4_n,
+    bvt_load_raw_const,
+    bvt_load_raw_half_const,
+    bvt_dot_4x32_h2x4_ni,
+    bvt_load_slice_4x32_const,
+    bvt_dot_n32k64_h2x4_ni,
+    bvt_halo_n32k64_const,
+    bvt_ldg_n32k64_raw,
+    bvt_load_n32k64_const,
+    bvt_unpack_4x32_qmma_ni,
+    bvt_unpack_n32k64_qmma_ni,
+    bvt_unpack_qmma_pair8k,
     create_l2_evict_first_policy,
 )
 
@@ -191,7 +191,7 @@ def _p8k_dec_half_loop(
     s_lut_lo = s_pair + Uint32(lut_entries)
     while k128 < n_k128:
         sbp = base_sb + Int64(k128) * sb_bytes
-        raw = bvt33_load_raw_half_const(sbp, lane, half, r_hi, l2_policy, use_noalloc)
+        raw = bvt_load_raw_half_const(sbp, lane, half, r_hi, l2_policy, use_noalloc)
         for ks in cutlass.range_constexpr(4):
             k32 = (k128 << Int32(2)) + Int32(ks)
             xb = (k32 << Int32(5)) + (t_in_4 << Int32(2))
@@ -199,13 +199,13 @@ def _p8k_dec_half_loop(
             u4_lo = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb))
             u4_hi = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb + Int32(16)))
             x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
-            wp = bvt33_extract_ks_half_pair8k_const(raw, ks, r_hi, sign_xor_mode)
-            dot = bvt33_dot_h2x4_pair8k(
+            wp = bvt_extract_ks_half_pair8k_const(raw, ks, r_hi, sign_xor_mode)
+            dot = bvt_dot_h2x4_pair8k(
                 wp, s_pair, x0, x1, x2, x3, r_hi, lut_entries, sign_xor_mode
             )
             acc = b33_fma_f32(dot, b33_ue8m0_to_f32(ue), acc)
         if cutlass.const_expr(is_d2):
-            raw_lo = bvt33_load_raw_half_const(
+            raw_lo = bvt_load_raw_half_const(
                 sbp + Int64(lo_off), lane, half, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
@@ -215,10 +215,10 @@ def _p8k_dec_half_loop(
                 u4_lo = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb))
                 u4_hi = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb + Int32(16)))
                 x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
-                wp_lo = bvt33_extract_ks_half_pair8k_const(
+                wp_lo = bvt_extract_ks_half_pair8k_const(
                     raw_lo, ks, r_lo, sign_xor_mode
                 )
-                dot_lo = bvt33_dot_h2x4_pair8k(
+                dot_lo = bvt_dot_h2x4_pair8k(
                     wp_lo, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                 )
                 acc = b33_fma_f32(dot_lo, b33_ue8m0_to_f32(ue) * Float32(lo_scale), acc)
@@ -448,7 +448,7 @@ def _p8k_dec_full_compact_loop(
     s_lut_lo = s_pair + Uint32(lut_entries)
     while k128 < n_k128:
         sbp = base_sb + Int64(k128) * sb_bytes
-        raw = bvt33_load_raw_const(sbp, lane, r_hi, l2_policy, use_noalloc)
+        raw = bvt_load_raw_const(sbp, lane, r_hi, l2_policy, use_noalloc)
         for ks in cutlass.range_constexpr(4):
             k32 = (k128 << Int32(2)) + Int32(ks)
             xb = (k32 << Int32(5)) + (t_in_4 << Int32(2))
@@ -456,23 +456,23 @@ def _p8k_dec_full_compact_loop(
             u4_lo = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb))
             u4_hi = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb + Int32(16)))
             x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
-            wp0, wp1 = bvt33_extract_ks_pair8k_const(raw, ks, r_hi, sign_xor_mode)
+            wp0, wp1 = bvt_extract_ks_pair8k_const(raw, ks, r_hi, sign_xor_mode)
             acc0 = b33_fma_f32(
-                bvt33_dot_h2x4_pair8k(
+                bvt_dot_h2x4_pair8k(
                     wp0, s_pair, x0, x1, x2, x3, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa,
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_h2x4_pair8k(
+                bvt_dot_h2x4_pair8k(
                     wp1, s_pair, x0, x1, x2, x3, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa,
                 acc1,
             )
         if cutlass.const_expr(is_d2):
-            raw_lo = bvt33_load_raw_const(
+            raw_lo = bvt_load_raw_const(
                 sbp + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
@@ -484,18 +484,16 @@ def _p8k_dec_full_compact_loop(
                 u4_lo = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb))
                 u4_hi = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb + Int32(16)))
                 x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
-                wp0, wp1 = bvt33_extract_ks_pair8k_const(
-                    raw_lo, ks, r_lo, sign_xor_mode
-                )
+                wp0, wp1 = bvt_extract_ks_pair8k_const(raw_lo, ks, r_lo, sign_xor_mode)
                 acc0 = b33_fma_f32(
-                    bvt33_dot_h2x4_pair8k(
+                    bvt_dot_h2x4_pair8k(
                         wp0, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                     ),
                     sa_lo,
                     acc0,
                 )
                 acc1 = b33_fma_f32(
-                    bvt33_dot_h2x4_pair8k(
+                    bvt_dot_h2x4_pair8k(
                         wp1, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                     ),
                     sa_lo,
@@ -715,22 +713,22 @@ def _p8k_dec_full_loop(
     s_lut_lo = s_pair + Uint32(lut_entries)
     while k128 < n_k128:
         sbp = base_sb + Int64(k128) * sb_bytes
-        raw = bvt33_load_raw_const(sbp, lane, r_hi, l2_policy, use_noalloc)
+        raw = bvt_load_raw_const(sbp, lane, r_hi, l2_policy, use_noalloc)
         for ks in cutlass.range_constexpr(4):
             xb0 = (
                 (((k128 << Int32(2)) + Int32(ks)) << Int32(4)) + (t_in_4 << Int32(1))
             ) << Int32(2)
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0 + Int32(32)))
-            wp0, wp1 = bvt33_extract_ks_pair8k_const(raw, ks, r_hi, sign_xor_mode)
-            acc0 = acc0 + bvt33_dot_h2x4_pair8k(
+            wp0, wp1 = bvt_extract_ks_pair8k_const(raw, ks, r_hi, sign_xor_mode)
+            acc0 = acc0 + bvt_dot_h2x4_pair8k(
                 wp0, s_pair, x0, x1, x2, x3, r_hi, lut_entries, sign_xor_mode
             )
-            acc1 = acc1 + bvt33_dot_h2x4_pair8k(
+            acc1 = acc1 + bvt_dot_h2x4_pair8k(
                 wp1, s_pair, x0, x1, x2, x3, r_hi, lut_entries, sign_xor_mode
             )
         if cutlass.const_expr(is_d2):
-            raw_lo = bvt33_load_raw_const(
+            raw_lo = bvt_load_raw_const(
                 sbp + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
@@ -740,18 +738,16 @@ def _p8k_dec_full_loop(
                 ) << Int32(2)
                 x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0))
                 x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0 + Int32(32)))
-                wp0, wp1 = bvt33_extract_ks_pair8k_const(
-                    raw_lo, ks, r_lo, sign_xor_mode
-                )
+                wp0, wp1 = bvt_extract_ks_pair8k_const(raw_lo, ks, r_lo, sign_xor_mode)
                 acc0 = b33_fma_f32(
-                    bvt33_dot_h2x4_pair8k(
+                    bvt_dot_h2x4_pair8k(
                         wp0, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                     ),
                     Float32(lo_scale),
                     acc0,
                 )
                 acc1 = b33_fma_f32(
-                    bvt33_dot_h2x4_pair8k(
+                    bvt_dot_h2x4_pair8k(
                         wp1, s_lut_lo, x0, x1, x2, x3, r_lo, lut_entries, sign_xor_mode
                     ),
                     Float32(lo_scale),
@@ -971,8 +967,8 @@ def _hyb4x32_dec_n32_compact_loop(
             k32_b = k32 + k_step
             tp0 = base_n32 + Int64(k32) * sb32 + ring_hi_off
             tp1 = base_n32 + Int64(k32_b) * sb32 + ring_hi_off
-            sl0 = bvt33_load_slice_4x32_const(tp0, t4, r_hi, l2_policy, use_noalloc)
-            sl1 = bvt33_load_slice_4x32_const(tp1, t4, r_hi, l2_policy, use_noalloc)
+            sl0 = bvt_load_slice_4x32_const(tp0, t4, r_hi, l2_policy, use_noalloc)
+            sl1 = bvt_load_slice_4x32_const(tp1, t4, r_hi, l2_policy, use_noalloc)
             xb0 = (k32 << Int32(5)) + (t4 << Int32(2))
             sa0 = b33_ue8m0_to_f32(b3_ld_shared_u8(s_sf_u8 + Uint32(k32)))
             x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(
@@ -980,28 +976,28 @@ def _hyb4x32_dec_n32_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xb0 + Int32(16))),
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl0, s_pair, x0, x1, x2, x3, 0, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa0,
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl0, s_pair, x0, x1, x2, x3, 1, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa0,
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl0, s_pair, x0, x1, x2, x3, 2, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa0,
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl0, s_pair, x0, x1, x2, x3, 3, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa0,
@@ -1014,28 +1010,28 @@ def _hyb4x32_dec_n32_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xb1 + Int32(16))),
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl1, s_pair, y0, y1, y2, y3, 0, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa1,
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl1, s_pair, y0, y1, y2, y3, 1, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa1,
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl1, s_pair, y0, y1, y2, y3, 2, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa1,
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl1, s_pair, y0, y1, y2, y3, 3, r_hi, lut_entries, sign_xor_mode
                 ),
                 sa1,
@@ -1049,32 +1045,32 @@ def _hyb4x32_dec_n32_compact_loop(
         u4_lo = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb))
         u4_hi = b3_ld_shared_u32(s_x_e4m3 + Uint32(xb + Int32(16)))
         x0, x1, x2, x3 = b33_e4m3x8_to_h2x4_unscaled(u4_lo, u4_hi)
-        sl = bvt33_load_slice_4x32_const(
+        sl = bvt_load_slice_4x32_const(
             tile_p + ring_hi_off, t4, r_hi, l2_policy, use_noalloc
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_4x32_h2x4_ni(
+            bvt_dot_4x32_h2x4_ni(
                 sl, s_pair, x0, x1, x2, x3, 0, r_hi, lut_entries, sign_xor_mode
             ),
             sa,
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_4x32_h2x4_ni(
+            bvt_dot_4x32_h2x4_ni(
                 sl, s_pair, x0, x1, x2, x3, 1, r_hi, lut_entries, sign_xor_mode
             ),
             sa,
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_4x32_h2x4_ni(
+            bvt_dot_4x32_h2x4_ni(
                 sl, s_pair, x0, x1, x2, x3, 2, r_hi, lut_entries, sign_xor_mode
             ),
             sa,
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_4x32_h2x4_ni(
+            bvt_dot_4x32_h2x4_ni(
                 sl, s_pair, x0, x1, x2, x3, 3, r_hi, lut_entries, sign_xor_mode
             ),
             sa,
@@ -1082,32 +1078,32 @@ def _hyb4x32_dec_n32_compact_loop(
         )
         if cutlass.const_expr(is_d2):
             sa_lo = sa * Float32(lo_scale)
-            sl_lo = bvt33_load_slice_4x32_const(
+            sl_lo = bvt_load_slice_4x32_const(
                 tile_p + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 0, r_lo, lut_entries, sign_xor_mode
                 ),
                 sa_lo,
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 1, r_lo, lut_entries, sign_xor_mode
                 ),
                 sa_lo,
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 2, r_lo, lut_entries, sign_xor_mode
                 ),
                 sa_lo,
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 3, r_lo, lut_entries, sign_xor_mode
                 ),
                 sa_lo,
@@ -1157,36 +1153,36 @@ def _hyb4x32_dec_n32_preexp_loop(
             k32_b = k32 + k_step
             tp0 = base_n32 + Int64(k32) * sb32 + ring_hi_off
             tp1 = base_n32 + Int64(k32_b) * sb32 + ring_hi_off
-            sl0 = bvt33_load_slice_4x32_const(tp0, t4, r_hi, l2_policy, use_noalloc)
-            sl1 = bvt33_load_slice_4x32_const(tp1, t4, r_hi, l2_policy, use_noalloc)
+            sl0 = bvt_load_slice_4x32_const(tp0, t4, r_hi, l2_policy, use_noalloc)
+            sl1 = bvt_load_slice_4x32_const(tp1, t4, r_hi, l2_policy, use_noalloc)
             xb0 = ((k32 << Int32(5)) + (t4 << Int32(2))) << Int32(1)
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb0 + Int32(32)))
-            acc0 = acc0 + bvt33_dot_4x32_h2x4_ni(
+            acc0 = acc0 + bvt_dot_4x32_h2x4_ni(
                 sl0, s_pair, x0, x1, x2, x3, 0, r_hi, lut_entries, sign_xor_mode
             )
-            acc1 = acc1 + bvt33_dot_4x32_h2x4_ni(
+            acc1 = acc1 + bvt_dot_4x32_h2x4_ni(
                 sl0, s_pair, x0, x1, x2, x3, 1, r_hi, lut_entries, sign_xor_mode
             )
-            acc2 = acc2 + bvt33_dot_4x32_h2x4_ni(
+            acc2 = acc2 + bvt_dot_4x32_h2x4_ni(
                 sl0, s_pair, x0, x1, x2, x3, 2, r_hi, lut_entries, sign_xor_mode
             )
-            acc3 = acc3 + bvt33_dot_4x32_h2x4_ni(
+            acc3 = acc3 + bvt_dot_4x32_h2x4_ni(
                 sl0, s_pair, x0, x1, x2, x3, 3, r_hi, lut_entries, sign_xor_mode
             )
             xb1 = ((k32_b << Int32(5)) + (t4 << Int32(2))) << Int32(1)
             y0, y1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb1))
             y2, y3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb1 + Int32(32)))
-            acc0 = acc0 + bvt33_dot_4x32_h2x4_ni(
+            acc0 = acc0 + bvt_dot_4x32_h2x4_ni(
                 sl1, s_pair, y0, y1, y2, y3, 0, r_hi, lut_entries, sign_xor_mode
             )
-            acc1 = acc1 + bvt33_dot_4x32_h2x4_ni(
+            acc1 = acc1 + bvt_dot_4x32_h2x4_ni(
                 sl1, s_pair, y0, y1, y2, y3, 1, r_hi, lut_entries, sign_xor_mode
             )
-            acc2 = acc2 + bvt33_dot_4x32_h2x4_ni(
+            acc2 = acc2 + bvt_dot_4x32_h2x4_ni(
                 sl1, s_pair, y0, y1, y2, y3, 2, r_hi, lut_entries, sign_xor_mode
             )
-            acc3 = acc3 + bvt33_dot_4x32_h2x4_ni(
+            acc3 = acc3 + bvt_dot_4x32_h2x4_ni(
                 sl1, s_pair, y0, y1, y2, y3, 3, r_hi, lut_entries, sign_xor_mode
             )
             k32 = k32 + k_step2
@@ -1195,48 +1191,48 @@ def _hyb4x32_dec_n32_preexp_loop(
         xb = ((k32 << Int32(5)) + (t4 << Int32(2))) << Int32(1)
         x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb))
         x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xb + Int32(32)))
-        sl = bvt33_load_slice_4x32_const(
+        sl = bvt_load_slice_4x32_const(
             tile_p + ring_hi_off, t4, r_hi, l2_policy, use_noalloc
         )
-        acc0 = acc0 + bvt33_dot_4x32_h2x4_ni(
+        acc0 = acc0 + bvt_dot_4x32_h2x4_ni(
             sl, s_pair, x0, x1, x2, x3, 0, r_hi, lut_entries, sign_xor_mode
         )
-        acc1 = acc1 + bvt33_dot_4x32_h2x4_ni(
+        acc1 = acc1 + bvt_dot_4x32_h2x4_ni(
             sl, s_pair, x0, x1, x2, x3, 1, r_hi, lut_entries, sign_xor_mode
         )
-        acc2 = acc2 + bvt33_dot_4x32_h2x4_ni(
+        acc2 = acc2 + bvt_dot_4x32_h2x4_ni(
             sl, s_pair, x0, x1, x2, x3, 2, r_hi, lut_entries, sign_xor_mode
         )
-        acc3 = acc3 + bvt33_dot_4x32_h2x4_ni(
+        acc3 = acc3 + bvt_dot_4x32_h2x4_ni(
             sl, s_pair, x0, x1, x2, x3, 3, r_hi, lut_entries, sign_xor_mode
         )
         if cutlass.const_expr(is_d2):
-            sl_lo = bvt33_load_slice_4x32_const(
+            sl_lo = bvt_load_slice_4x32_const(
                 tile_p + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 0, r_lo, lut_entries, sign_xor_mode
                 ),
                 Float32(lo_scale),
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 1, r_lo, lut_entries, sign_xor_mode
                 ),
                 Float32(lo_scale),
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 2, r_lo, lut_entries, sign_xor_mode
                 ),
                 Float32(lo_scale),
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_4x32_h2x4_ni(
+                bvt_dot_4x32_h2x4_ni(
                     sl_lo, s_lut_lo, x0, x1, x2, x3, 3, r_lo, lut_entries, sign_xor_mode
                 ),
                 Float32(lo_scale),
@@ -1625,7 +1621,7 @@ def _n32k64_dec_compact_loop(
         k64_step2 = k64_step + k64_step
         while k64 + k64_step < n_k64:
             k64_n = k64 + k64_step
-            raw0 = bvt33_ldg_n32k64_raw(
+            raw0 = bvt_ldg_n32k64_raw(
                 base_n32 + Int64(k64) * sb_bytes,
                 lane,
                 r_hi,
@@ -1633,7 +1629,7 @@ def _n32k64_dec_compact_loop(
                 use_noalloc,
                 evict_first,
             )
-            raw1 = bvt33_ldg_n32k64_raw(
+            raw1 = bvt_ldg_n32k64_raw(
                 base_n32 + Int64(k64_n) * sb_bytes,
                 lane,
                 r_hi,
@@ -1641,7 +1637,7 @@ def _n32k64_dec_compact_loop(
                 use_noalloc,
                 evict_first,
             )
-            sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, r_hi)
+            sl0_a, sl0_b = bvt_halo_n32k64_const(raw0, lane, r_hi)
             # --- Stage 0: k64 ---
             k32_a0 = k64 << Int32(1)
             xba0 = (k32_a0 << Int32(5)) + (t4 << Int32(2))
@@ -1651,7 +1647,7 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xba0 + Int32(16))),
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_a,
                     s_pair,
                     x0,
@@ -1669,7 +1665,7 @@ def _n32k64_dec_compact_loop(
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_a,
                     s_pair,
                     x0,
@@ -1687,7 +1683,7 @@ def _n32k64_dec_compact_loop(
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_a,
                     s_pair,
                     x0,
@@ -1705,7 +1701,7 @@ def _n32k64_dec_compact_loop(
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_a,
                     s_pair,
                     x0,
@@ -1730,7 +1726,7 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb0 + Int32(16))),
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_b,
                     s_pair,
                     x0,
@@ -1748,7 +1744,7 @@ def _n32k64_dec_compact_loop(
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_b,
                     s_pair,
                     x0,
@@ -1766,7 +1762,7 @@ def _n32k64_dec_compact_loop(
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_b,
                     s_pair,
                     x0,
@@ -1784,7 +1780,7 @@ def _n32k64_dec_compact_loop(
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl0_b,
                     s_pair,
                     x0,
@@ -1802,7 +1798,7 @@ def _n32k64_dec_compact_loop(
                 acc3,
             )
             # --- Stage 1: k64_n (raw1 already returned during Stage 0!) ---
-            sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+            sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
             k32_a1 = k64_n << Int32(1)
             xba1 = (k32_a1 << Int32(5)) + (t4 << Int32(2))
             saa1 = b33_ue8m0_to_f32(b3_ld_shared_u8(s_sf_u8 + Uint32(k32_a1)))
@@ -1811,7 +1807,7 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xba1 + Int32(16))),
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl1_a,
                     s_pair,
                     x0,
@@ -1829,7 +1825,7 @@ def _n32k64_dec_compact_loop(
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl1_a,
                     s_pair,
                     x0,
@@ -1847,7 +1843,7 @@ def _n32k64_dec_compact_loop(
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl1_a,
                     s_pair,
                     x0,
@@ -1865,7 +1861,7 @@ def _n32k64_dec_compact_loop(
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl1_a,
                     s_pair,
                     x0,
@@ -1891,7 +1887,7 @@ def _n32k64_dec_compact_loop(
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb1 + Int32(16))),
                 )
                 acc0 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl1_b,
                         s_pair,
                         x0,
@@ -1909,7 +1905,7 @@ def _n32k64_dec_compact_loop(
                     acc0,
                 )
                 acc1 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl1_b,
                         s_pair,
                         x0,
@@ -1927,7 +1923,7 @@ def _n32k64_dec_compact_loop(
                     acc1,
                 )
                 acc2 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl1_b,
                         s_pair,
                         x0,
@@ -1945,7 +1941,7 @@ def _n32k64_dec_compact_loop(
                     acc2,
                 )
                 acc3 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl1_b,
                         s_pair,
                         x0,
@@ -1965,7 +1961,7 @@ def _n32k64_dec_compact_loop(
             k64 = k64 + k64_step2
     while k64 < n_k64:
         sb_p = base_n32 + Int64(k64) * sb_bytes
-        sl_a, sl_b = bvt33_load_n32k64_const(
+        sl_a, sl_b = bvt_load_n32k64_const(
             sb_p, lane, r_hi, l2_policy, use_noalloc, evict_first
         )
         k32_a = k64 << Int32(1)
@@ -1976,7 +1972,7 @@ def _n32k64_dec_compact_loop(
             b3_ld_shared_u32(s_x_e4m3 + Uint32(xba + Int32(16))),
         )
         acc0 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_pair,
                 x0,
@@ -1994,7 +1990,7 @@ def _n32k64_dec_compact_loop(
             acc0,
         )
         acc1 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_pair,
                 x0,
@@ -2012,7 +2008,7 @@ def _n32k64_dec_compact_loop(
             acc1,
         )
         acc2 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_pair,
                 x0,
@@ -2030,7 +2026,7 @@ def _n32k64_dec_compact_loop(
             acc2,
         )
         acc3 = b33_fma_f32(
-            bvt33_dot_n32k64_h2x4_ni(
+            bvt_dot_n32k64_h2x4_ni(
                 sl_a,
                 s_pair,
                 x0,
@@ -2056,7 +2052,7 @@ def _n32k64_dec_compact_loop(
                 b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb + Int32(16))),
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_b,
                     s_pair,
                     y0,
@@ -2074,7 +2070,7 @@ def _n32k64_dec_compact_loop(
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_b,
                     s_pair,
                     y0,
@@ -2092,7 +2088,7 @@ def _n32k64_dec_compact_loop(
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_b,
                     s_pair,
                     y0,
@@ -2110,7 +2106,7 @@ def _n32k64_dec_compact_loop(
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_b,
                     s_pair,
                     y0,
@@ -2128,12 +2124,12 @@ def _n32k64_dec_compact_loop(
                 acc3,
             )
         if cutlass.const_expr(is_d2):
-            sl_la, sl_lb = bvt33_load_n32k64_const(
+            sl_la, sl_lb = bvt_load_n32k64_const(
                 sb_p + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc, evict_first
             )
             saa_lo = saa * Float32(lo_scale)
             acc0 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2151,7 +2147,7 @@ def _n32k64_dec_compact_loop(
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2169,7 +2165,7 @@ def _n32k64_dec_compact_loop(
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2187,7 +2183,7 @@ def _n32k64_dec_compact_loop(
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2214,7 +2210,7 @@ def _n32k64_dec_compact_loop(
                     b3_ld_shared_u32(s_x_e4m3 + Uint32(xbb + Int32(16))),
                 )
                 acc0 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -2232,7 +2228,7 @@ def _n32k64_dec_compact_loop(
                     acc0,
                 )
                 acc1 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -2250,7 +2246,7 @@ def _n32k64_dec_compact_loop(
                     acc1,
                 )
                 acc2 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -2268,7 +2264,7 @@ def _n32k64_dec_compact_loop(
                     acc2,
                 )
                 acc3 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -2331,7 +2327,7 @@ def _n32k64_dec_preexp_loop(
         k64_step2 = k64_step + k64_step
         while k64 + k64_step < n_k64:
             k64_n = k64 + k64_step
-            raw0 = bvt33_ldg_n32k64_raw(
+            raw0 = bvt_ldg_n32k64_raw(
                 base_n32 + Int64(k64) * sb_bytes,
                 lane,
                 r_hi,
@@ -2339,7 +2335,7 @@ def _n32k64_dec_preexp_loop(
                 use_noalloc,
                 evict_first,
             )
-            raw1 = bvt33_ldg_n32k64_raw(
+            raw1 = bvt_ldg_n32k64_raw(
                 base_n32 + Int64(k64_n) * sb_bytes,
                 lane,
                 r_hi,
@@ -2347,12 +2343,12 @@ def _n32k64_dec_preexp_loop(
                 use_noalloc,
                 evict_first,
             )
-            sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, r_hi)
+            sl0_a, sl0_b = bvt_halo_n32k64_const(raw0, lane, r_hi)
             k32_a0 = k64 << Int32(1)
             xha0 = (k32_a0 << Int32(4)) + (t4 << Int32(1))
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xha0 << Int32(2)))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xha0 + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(
+            acc0 = acc0 + bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_pair,
                 x0,
@@ -2366,7 +2362,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(
+            acc1 = acc1 + bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_pair,
                 x0,
@@ -2380,7 +2376,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(
+            acc2 = acc2 + bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_pair,
                 x0,
@@ -2394,7 +2390,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(
+            acc3 = acc3 + bvt_dot_n32k64_h2x4_ni(
                 sl0_a,
                 s_pair,
                 x0,
@@ -2412,7 +2408,7 @@ def _n32k64_dec_preexp_loop(
             xhb0 = (k32_b0 << Int32(4)) + (t4 << Int32(1))
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xhb0 << Int32(2)))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xhb0 + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(
+            acc0 = acc0 + bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_pair,
                 x0,
@@ -2426,7 +2422,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(
+            acc1 = acc1 + bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_pair,
                 x0,
@@ -2440,7 +2436,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(
+            acc2 = acc2 + bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_pair,
                 x0,
@@ -2454,7 +2450,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(
+            acc3 = acc3 + bvt_dot_n32k64_h2x4_ni(
                 sl0_b,
                 s_pair,
                 x0,
@@ -2468,12 +2464,12 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+            sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
             k32_a1 = k64_n << Int32(1)
             xha1 = (k32_a1 << Int32(4)) + (t4 << Int32(1))
             x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xha1 << Int32(2)))
             x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xha1 + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(
+            acc0 = acc0 + bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_pair,
                 x0,
@@ -2487,7 +2483,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(
+            acc1 = acc1 + bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_pair,
                 x0,
@@ -2501,7 +2497,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(
+            acc2 = acc2 + bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_pair,
                 x0,
@@ -2515,7 +2511,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(
+            acc3 = acc3 + bvt_dot_n32k64_h2x4_ni(
                 sl1_a,
                 s_pair,
                 x0,
@@ -2536,7 +2532,7 @@ def _n32k64_dec_preexp_loop(
                 x2, x3 = b3_ld_shared_v2_u32(
                     s_x_h2 + Uint32((xhb1 + Int32(8)) << Int32(2))
                 )
-                acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(
+                acc0 = acc0 + bvt_dot_n32k64_h2x4_ni(
                     sl1_b,
                     s_pair,
                     x0,
@@ -2550,7 +2546,7 @@ def _n32k64_dec_preexp_loop(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 )
-                acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(
+                acc1 = acc1 + bvt_dot_n32k64_h2x4_ni(
                     sl1_b,
                     s_pair,
                     x0,
@@ -2564,7 +2560,7 @@ def _n32k64_dec_preexp_loop(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 )
-                acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(
+                acc2 = acc2 + bvt_dot_n32k64_h2x4_ni(
                     sl1_b,
                     s_pair,
                     x0,
@@ -2578,7 +2574,7 @@ def _n32k64_dec_preexp_loop(
                     sign_xor_mode,
                     rate_s_bits_packed=rate_s_bits_packed,
                 )
-                acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(
+                acc3 = acc3 + bvt_dot_n32k64_h2x4_ni(
                     sl1_b,
                     s_pair,
                     x0,
@@ -2595,14 +2591,14 @@ def _n32k64_dec_preexp_loop(
             k64 = k64 + k64_step2
     while k64 < n_k64:
         sb_p = base_n32 + Int64(k64) * sb_bytes
-        sl_a, sl_b = bvt33_load_n32k64_const(
+        sl_a, sl_b = bvt_load_n32k64_const(
             sb_p, lane, r_hi, l2_policy, use_noalloc, evict_first
         )
         k32_a = k64 << Int32(1)
         xha = (k32_a << Int32(4)) + (t4 << Int32(1))
         x0, x1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xha << Int32(2)))
         x2, x3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xha + Int32(8)) << Int32(2)))
-        acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(
+        acc0 = acc0 + bvt_dot_n32k64_h2x4_ni(
             sl_a,
             s_pair,
             x0,
@@ -2616,7 +2612,7 @@ def _n32k64_dec_preexp_loop(
             sign_xor_mode,
             rate_s_bits_packed=rate_s_bits_packed,
         )
-        acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(
+        acc1 = acc1 + bvt_dot_n32k64_h2x4_ni(
             sl_a,
             s_pair,
             x0,
@@ -2630,7 +2626,7 @@ def _n32k64_dec_preexp_loop(
             sign_xor_mode,
             rate_s_bits_packed=rate_s_bits_packed,
         )
-        acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(
+        acc2 = acc2 + bvt_dot_n32k64_h2x4_ni(
             sl_a,
             s_pair,
             x0,
@@ -2644,7 +2640,7 @@ def _n32k64_dec_preexp_loop(
             sign_xor_mode,
             rate_s_bits_packed=rate_s_bits_packed,
         )
-        acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(
+        acc3 = acc3 + bvt_dot_n32k64_h2x4_ni(
             sl_a,
             s_pair,
             x0,
@@ -2663,7 +2659,7 @@ def _n32k64_dec_preexp_loop(
             xhb = (k32_b << Int32(4)) + (t4 << Int32(1))
             y0, y1 = b3_ld_shared_v2_u32(s_x_h2 + Uint32(xhb << Int32(2)))
             y2, y3 = b3_ld_shared_v2_u32(s_x_h2 + Uint32((xhb + Int32(8)) << Int32(2)))
-            acc0 = acc0 + bvt33_dot_n32k64_h2x4_ni(
+            acc0 = acc0 + bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_pair,
                 y0,
@@ -2677,7 +2673,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc1 = acc1 + bvt33_dot_n32k64_h2x4_ni(
+            acc1 = acc1 + bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_pair,
                 y0,
@@ -2691,7 +2687,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc2 = acc2 + bvt33_dot_n32k64_h2x4_ni(
+            acc2 = acc2 + bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_pair,
                 y0,
@@ -2705,7 +2701,7 @@ def _n32k64_dec_preexp_loop(
                 sign_xor_mode,
                 rate_s_bits_packed=rate_s_bits_packed,
             )
-            acc3 = acc3 + bvt33_dot_n32k64_h2x4_ni(
+            acc3 = acc3 + bvt_dot_n32k64_h2x4_ni(
                 sl_b,
                 s_pair,
                 y0,
@@ -2720,11 +2716,11 @@ def _n32k64_dec_preexp_loop(
                 rate_s_bits_packed=rate_s_bits_packed,
             )
         if cutlass.const_expr(is_d2):
-            sl_la, sl_lb = bvt33_load_n32k64_const(
+            sl_la, sl_lb = bvt_load_n32k64_const(
                 sb_p + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc, evict_first
             )
             acc0 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2742,7 +2738,7 @@ def _n32k64_dec_preexp_loop(
                 acc0,
             )
             acc1 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2760,7 +2756,7 @@ def _n32k64_dec_preexp_loop(
                 acc1,
             )
             acc2 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2778,7 +2774,7 @@ def _n32k64_dec_preexp_loop(
                 acc2,
             )
             acc3 = b33_fma_f32(
-                bvt33_dot_n32k64_h2x4_ni(
+                bvt_dot_n32k64_h2x4_ni(
                     sl_la,
                     s_lut_lo,
                     x0,
@@ -2802,7 +2798,7 @@ def _n32k64_dec_preexp_loop(
                     s_x_h2 + Uint32((xhb + Int32(8)) << Int32(2))
                 )
                 acc0 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -2820,7 +2816,7 @@ def _n32k64_dec_preexp_loop(
                     acc0,
                 )
                 acc1 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -2838,7 +2834,7 @@ def _n32k64_dec_preexp_loop(
                     acc1,
                 )
                 acc2 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -2856,7 +2852,7 @@ def _n32k64_dec_preexp_loop(
                     acc2,
                 )
                 acc3 = b33_fma_f32(
-                    bvt33_dot_n32k64_h2x4_ni(
+                    bvt_dot_n32k64_h2x4_ni(
                         sl_lb,
                         s_lut_lo,
                         z0,
@@ -3259,7 +3255,7 @@ def _n32k64_dec_dispatch(
     return a0, a1, a2, a3
 
 
-class Bvt33DecW1N8FusedSiluKernel:
+class BvtDecW1N8FusedSiluKernel:
     """Fine-grained N=8 DecW1 (7 CTAs/SM @ 64 regs, 13.5 KiB SMEM -> 1-wave at M=1 R=8!)."""
 
     max_rregcount = 64
@@ -3389,7 +3385,7 @@ class Bvt33DecW1N8FusedSiluKernel:
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
             )
             tok = route // Int32(self.topk)
@@ -3506,7 +3502,7 @@ class Bvt33DecW1N8FusedSiluKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-class Bvt33DecW1N16FusedSiluKernel:
+class BvtDecW1N16FusedSiluKernel:
     """Multi-N16 DecW1 with runtime n_rep (N=16/32/64 per CTA): loads s_pair + s_x ONCE per CTA!
 
     - pre_expand_x=False: 13.4 KiB SMEM (7 CTAs/SM), deferred-UE shared across both n8 halves.
@@ -3683,7 +3679,7 @@ class Bvt33DecW1N16FusedSiluKernel:
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
             )
             tok = route // Int32(self.topk)
@@ -4079,7 +4075,7 @@ class Bvt33DecW1N16FusedSiluKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-class Bvt33DecW1N16SplitKKernel:
+class BvtDecW1N16SplitKKernel:
     """Split-K grid_z (2x/4x) DecW1N16 for single-expert C=1 FC1 (72 -> 144/288 CTAs, strictly runtime)."""
 
     max_rregcount = 64
@@ -4234,7 +4230,7 @@ class Bvt33DecW1N16SplitKKernel:
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w1_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
             )
             tok = route // Int32(self.topk)
@@ -4412,7 +4408,7 @@ class Bvt33DecW1N16SplitKKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-class Bvt33DecW1SplitKReduceKernel:
+class BvtDecW1SplitKReduceKernel:
     """Deterministic L2-resident FP32 Split-K reducer + row_scale + fused SwiGLU -> d_act_raw (FP16)."""
 
     def __init__(
@@ -4512,7 +4508,7 @@ class Bvt33DecW1SplitKReduceKernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
-class Bvt33DecW2FusedH128Kernel:
+class BvtDecW2FusedH128Kernel:
     """Multi-N DecW2 (8 CTAs/SM @ 64 regs, 10.5 KiB SMEM): loads s_pair + H128 ONCE per CTA across n_rep tiles!"""
 
     max_rregcount = 64
@@ -4650,7 +4646,7 @@ class Bvt33DecW2FusedH128Kernel:
         else:
             rate = Int32(b3_ld_nc_u8(Int64(w2_rates_ptr.toint()) + Int64(eid)))
             lut_row = rate if cutlass.const_expr(self.per_rate_lut) else Int32(0)
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, lut_row, tid, 128, self.lut_entries
             )
             n_i128 = Int32(self.inter // 128)
@@ -5275,7 +5271,7 @@ def _p8k_m16_w1_4w_kloop(
         )
         row_g_safe = row_g if (cutlass.const_expr(exact_n) or valid_n) else w1_base_e
         cur_g = (
-            bvt33_ldg_n32k64_raw(row_g_safe, lane, r_hi, l2_policy, use_noalloc, False)
+            bvt_ldg_n32k64_raw(row_g_safe, lane, r_hi, l2_policy, use_noalloc, False)
             if cutlass.const_expr(use_cross_k128_g)
             else ()
         )
@@ -5308,8 +5304,8 @@ def _p8k_m16_w1_4w_kloop(
                     # half=0: cur_g(k64=2*k128) prefetched when n_words <= 3; rate 7 issues Gate0+Up0 together for 2x MLP with 0 spills!
                     k64_0 = k128 << Int32(1)
                     if cutlass.const_expr(use_cross_k128_g):
-                        slg_a, slg_b = bvt33_halo_n32k64_const(cur_g, lane, r_hi)
-                        raw_u0 = bvt33_ldg_n32k64_raw(
+                        slg_a, slg_b = bvt_halo_n32k64_const(cur_g, lane, r_hi)
+                        raw_u0 = bvt_ldg_n32k64_raw(
                             row_g_safe + Int64(k64_0) * sb64 + u_stride,
                             lane,
                             r_hi,
@@ -5319,10 +5315,10 @@ def _p8k_m16_w1_4w_kloop(
                         )
                     else:
                         sbg0_r7 = row_g_safe + Int64(k64_0) * sb64
-                        raw_g0 = bvt33_ldg_n32k64_raw(
+                        raw_g0 = bvt_ldg_n32k64_raw(
                             sbg0_r7, lane, r_hi, l2_policy, use_noalloc, False
                         )
-                        raw_u0 = bvt33_ldg_n32k64_raw(
+                        raw_u0 = bvt_ldg_n32k64_raw(
                             sbg0_r7 + u_stride,
                             lane,
                             r_hi,
@@ -5330,7 +5326,7 @@ def _p8k_m16_w1_4w_kloop(
                             use_noalloc,
                             False,
                         )
-                        slg_a, slg_b = bvt33_halo_n32k64_const(raw_g0, lane, r_hi)
+                        slg_a, slg_b = bvt_halo_n32k64_const(raw_g0, lane, r_hi)
                     a0, a1, a2, a3 = b3_ldmatrix_x4(
                         s_a
                         + Uint32(
@@ -5339,7 +5335,7 @@ def _p8k_m16_w1_4w_kloop(
                             + (((Int32(0) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         0,
@@ -5349,7 +5345,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         1,
@@ -5359,7 +5355,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         2,
@@ -5369,7 +5365,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         3,
@@ -5412,8 +5408,8 @@ def _p8k_m16_w1_4w_kloop(
                     )
                     for ii in cutlass.range_constexpr(16):
                         g_acc[ii] = out_g[ii]
-                    slu_a, slu_b = bvt33_halo_n32k64_const(raw_u0, lane, r_hi)
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    slu_a, slu_b = bvt_halo_n32k64_const(raw_u0, lane, r_hi)
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         0,
@@ -5423,7 +5419,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         1,
@@ -5433,7 +5429,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         2,
@@ -5443,7 +5439,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         3,
@@ -5495,7 +5491,7 @@ def _p8k_m16_w1_4w_kloop(
                         )
                     )
                     sfa1 = sfa4 >> Uint32(8)
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         0,
@@ -5505,7 +5501,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         1,
@@ -5515,7 +5511,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         2,
@@ -5525,7 +5521,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         3,
@@ -5569,7 +5565,7 @@ def _p8k_m16_w1_4w_kloop(
                     for ii in cutlass.range_constexpr(16):
                         g_acc[ii] = out_g[ii]
                     # slg_a/slg_b/slu_a all dead -> prefetch Gate1 right before Up0 ks1!
-                    raw_g1 = bvt33_ldg_n32k64_raw(
+                    raw_g1 = bvt_ldg_n32k64_raw(
                         row_g_safe + Int64(k64_0 + Int32(1)) * sb64,
                         lane,
                         r_hi,
@@ -5577,7 +5573,7 @@ def _p8k_m16_w1_4w_kloop(
                         use_noalloc,
                         False,
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         0,
@@ -5587,7 +5583,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         1,
@@ -5597,7 +5593,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         2,
@@ -5607,7 +5603,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         3,
@@ -5651,8 +5647,8 @@ def _p8k_m16_w1_4w_kloop(
                     for ii in cutlass.range_constexpr(16):
                         u_acc[ii] = out_u[ii]
                     # half=1: Gate1 already ready! Halo Gate1 -> prefetch Up1 -> Gate1 ks2 -> Up1 ks2 -> ks3!
-                    slg_a, slg_b = bvt33_halo_n32k64_const(raw_g1, lane, r_hi)
-                    raw_u1 = bvt33_ldg_n32k64_raw(
+                    slg_a, slg_b = bvt_halo_n32k64_const(raw_g1, lane, r_hi)
+                    raw_u1 = bvt_ldg_n32k64_raw(
                         row_g_safe + Int64(k64_0 + Int32(1)) * sb64 + u_stride,
                         lane,
                         r_hi,
@@ -5669,7 +5665,7 @@ def _p8k_m16_w1_4w_kloop(
                         )
                     )
                     sfa2 = sfa4 >> Uint32(16)
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         0,
@@ -5679,7 +5675,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         1,
@@ -5689,7 +5685,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         2,
@@ -5699,7 +5695,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slg_a,
                         s_pair,
                         3,
@@ -5742,8 +5738,8 @@ def _p8k_m16_w1_4w_kloop(
                     )
                     for ii in cutlass.range_constexpr(16):
                         g_acc[ii] = out_g[ii]
-                    slu_a, slu_b = bvt33_halo_n32k64_const(raw_u1, lane, r_hi)
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    slu_a, slu_b = bvt_halo_n32k64_const(raw_u1, lane, r_hi)
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         0,
@@ -5753,7 +5749,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         1,
@@ -5763,7 +5759,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         2,
@@ -5773,7 +5769,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slu_a,
                         s_pair,
                         3,
@@ -5825,7 +5821,7 @@ def _p8k_m16_w1_4w_kloop(
                         )
                     )
                     sfa3 = sfa4 >> Uint32(24)
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         0,
@@ -5835,7 +5831,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         1,
@@ -5845,7 +5841,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         2,
@@ -5855,7 +5851,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slg_b,
                         s_pair,
                         3,
@@ -5905,7 +5901,7 @@ def _p8k_m16_w1_4w_kloop(
                             if (k128 + Int32(1) < n_k128_c)
                             else Int32(0)
                         )
-                        cur_g = bvt33_ldg_n32k64_raw(
+                        cur_g = bvt_ldg_n32k64_raw(
                             row_g_safe + Int64(kn) * sb64,
                             lane,
                             r_hi,
@@ -5913,7 +5909,7 @@ def _p8k_m16_w1_4w_kloop(
                             use_noalloc,
                             False,
                         )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         0,
@@ -5923,7 +5919,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         1,
@@ -5933,7 +5929,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         2,
@@ -5943,7 +5939,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         slu_b,
                         s_pair,
                         3,
@@ -5994,13 +5990,13 @@ def _p8k_m16_w1_4w_kloop(
                         ks1 = half * 2 + 1
                         k32_b = (k64 << Int32(1)) + Int32(1)
                         sbg = row_g_safe + Int64(k64) * sb64
-                        raw_g = bvt33_ldg_n32k64_raw(
+                        raw_g = bvt_ldg_n32k64_raw(
                             sbg, lane, r_hi, l2_policy, use_noalloc, False
                         )
-                        raw_u = bvt33_ldg_n32k64_raw(
+                        raw_u = bvt_ldg_n32k64_raw(
                             sbg + u_stride, lane, r_hi, l2_policy, use_noalloc, False
                         )
-                        slg_a, slg_b = bvt33_halo_n32k64_const(raw_g, lane, r_hi)
+                        slg_a, slg_b = bvt_halo_n32k64_const(raw_g, lane, r_hi)
                         a0, a1, a2, a3 = b3_ldmatrix_x4(
                             s_a
                             + Uint32(
@@ -6010,7 +6006,7 @@ def _p8k_m16_w1_4w_kloop(
                             )
                         )
                         sfa0 = sfa4 >> Uint32(ks0 * 8)
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                        b00, b01 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             0,
@@ -6020,7 +6016,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                        b10, b11 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             1,
@@ -6030,7 +6026,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                        b20, b21 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             2,
@@ -6040,7 +6036,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                        b30, b31 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             3,
@@ -6083,8 +6079,8 @@ def _p8k_m16_w1_4w_kloop(
                         )
                         for ii in cutlass.range_constexpr(16):
                             g_acc[ii] = out_g[ii]
-                        slu_a, slu_b = bvt33_halo_n32k64_const(raw_u, lane, r_hi)
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                        slu_a, slu_b = bvt_halo_n32k64_const(raw_u, lane, r_hi)
+                        b00, b01 = bvt_unpack_n32k64_qmma_ni(
                             slu_a,
                             s_pair,
                             0,
@@ -6094,7 +6090,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                        b10, b11 = bvt_unpack_n32k64_qmma_ni(
                             slu_a,
                             s_pair,
                             1,
@@ -6104,7 +6100,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                        b20, b21 = bvt_unpack_n32k64_qmma_ni(
                             slu_a,
                             s_pair,
                             2,
@@ -6114,7 +6110,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                        b30, b31 = bvt_unpack_n32k64_qmma_ni(
                             slu_a,
                             s_pair,
                             3,
@@ -6170,7 +6166,7 @@ def _p8k_m16_w1_4w_kloop(
                                 )
                             )
                             sfa1 = sfa4 >> Uint32(ks1 * 8)
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 0,
@@ -6180,7 +6176,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 1,
@@ -6190,7 +6186,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 2,
@@ -6200,7 +6196,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 3,
@@ -6243,7 +6239,7 @@ def _p8k_m16_w1_4w_kloop(
                             )
                             for ii in cutlass.range_constexpr(16):
                                 g_acc[ii] = out_g[ii]
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 slu_b,
                                 s_pair,
                                 0,
@@ -6253,7 +6249,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 slu_b,
                                 s_pair,
                                 1,
@@ -6263,7 +6259,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 slu_b,
                                 s_pair,
                                 2,
@@ -6273,7 +6269,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 slu_b,
                                 s_pair,
                                 3,
@@ -6319,8 +6315,8 @@ def _p8k_m16_w1_4w_kloop(
             elif cutlass.const_expr((not is_d2) and (not gated) and exact_k128):
                 if valid_n:
                     k64_0 = k128 << Int32(1)
-                    sl0_a, sl0_b = bvt33_halo_n32k64_const(cur_g, lane, r_hi)
-                    raw1 = bvt33_ldg_n32k64_raw(
+                    sl0_a, sl0_b = bvt_halo_n32k64_const(cur_g, lane, r_hi)
+                    raw1 = bvt_ldg_n32k64_raw(
                         row_g_safe + Int64(k64_0 + Int32(1)) * sb64,
                         lane,
                         r_hi,
@@ -6336,7 +6332,7 @@ def _p8k_m16_w1_4w_kloop(
                             + (((Int32(0) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         0,
@@ -6346,7 +6342,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         1,
@@ -6356,7 +6352,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         2,
@@ -6366,7 +6362,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         3,
@@ -6417,7 +6413,7 @@ def _p8k_m16_w1_4w_kloop(
                             + (((Int32(2) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         0,
@@ -6427,7 +6423,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         1,
@@ -6437,7 +6433,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         2,
@@ -6447,7 +6443,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         3,
@@ -6490,11 +6486,11 @@ def _p8k_m16_w1_4w_kloop(
                     )
                     for ii in cutlass.range_constexpr(16):
                         g_acc[ii] = out_g[ii]
-                    sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+                    sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
                     kn = (
                         (k64_0 + Int32(2)) if (k128 + Int32(1) < n_k128_c) else Int32(0)
                     )
-                    cur_g = bvt33_ldg_n32k64_raw(
+                    cur_g = bvt_ldg_n32k64_raw(
                         row_g_safe + Int64(kn) * sb64,
                         lane,
                         r_hi,
@@ -6510,7 +6506,7 @@ def _p8k_m16_w1_4w_kloop(
                             + (((Int32(4) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         0,
@@ -6520,7 +6516,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         1,
@@ -6530,7 +6526,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         2,
@@ -6540,7 +6536,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         3,
@@ -6591,7 +6587,7 @@ def _p8k_m16_w1_4w_kloop(
                             + (((Int32(6) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         0,
@@ -6601,7 +6597,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         1,
@@ -6611,7 +6607,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         2,
@@ -6621,7 +6617,7 @@ def _p8k_m16_w1_4w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         3,
@@ -6675,7 +6671,7 @@ def _p8k_m16_w1_4w_kloop(
                             w1_base_e
                             + (Int64(n32_g) * Int64(n_k64) + Int64(k64)) * sb64
                         )
-                        slg_a, slg_b = bvt33_load_n32k64_const(
+                        slg_a, slg_b = bvt_load_n32k64_const(
                             sbg, lane, r_hi, l2_policy, use_noalloc, False
                         )
                         a0, a1, a2, a3 = b3_ldmatrix_x4(
@@ -6686,7 +6682,7 @@ def _p8k_m16_w1_4w_kloop(
                                 + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))
                             )
                         )
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                        b00, b01 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             0,
@@ -6696,7 +6692,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                        b10, b11 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             1,
@@ -6706,7 +6702,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                        b20, b21 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             2,
@@ -6716,7 +6712,7 @@ def _p8k_m16_w1_4w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                        b30, b31 = bvt_unpack_n32k64_qmma_ni(
                             slg_a,
                             s_pair,
                             3,
@@ -6771,7 +6767,7 @@ def _p8k_m16_w1_4w_kloop(
                                     )
                                 )
                             )
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 0,
@@ -6781,7 +6777,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 1,
@@ -6791,7 +6787,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 2,
@@ -6801,7 +6797,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 slg_b,
                                 s_pair,
                                 3,
@@ -6846,7 +6842,7 @@ def _p8k_m16_w1_4w_kloop(
                                 g_acc[ii] = out_g[ii]
                         if cutlass.const_expr(gated):
                             sbu = sbg + u_stride
-                            slu_a, slu_b = bvt33_load_n32k64_const(
+                            slu_a, slu_b = bvt_load_n32k64_const(
                                 sbu, lane, r_hi, l2_policy, use_noalloc, False
                             )
                             a0, a1, a2, a3 = b3_ldmatrix_x4(
@@ -6860,7 +6856,7 @@ def _p8k_m16_w1_4w_kloop(
                                     )
                                 )
                             )
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 slu_a,
                                 s_pair,
                                 0,
@@ -6870,7 +6866,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 slu_a,
                                 s_pair,
                                 1,
@@ -6880,7 +6876,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 slu_a,
                                 s_pair,
                                 2,
@@ -6890,7 +6886,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 slu_a,
                                 s_pair,
                                 3,
@@ -6945,7 +6941,7 @@ def _p8k_m16_w1_4w_kloop(
                                         )
                                     )
                                 )
-                                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                     slu_b,
                                     s_pair,
                                     0,
@@ -6955,7 +6951,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                     slu_b,
                                     s_pair,
                                     1,
@@ -6965,7 +6961,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                     slu_b,
                                     s_pair,
                                     2,
@@ -6975,7 +6971,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                     slu_b,
                                     s_pair,
                                     3,
@@ -7019,7 +7015,7 @@ def _p8k_m16_w1_4w_kloop(
                                 for ii in cutlass.range_constexpr(16):
                                     u_acc[ii] = out_u[ii]
                         if cutlass.const_expr(is_d2):
-                            slg_la, slg_lb = bvt33_load_n32k64_const(
+                            slg_la, slg_lb = bvt_load_n32k64_const(
                                 sbg + Int64(lo_off),
                                 lane,
                                 r_lo,
@@ -7038,7 +7034,7 @@ def _p8k_m16_w1_4w_kloop(
                                     )
                                 )
                             )
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 slg_la,
                                 s_lut_lo,
                                 0,
@@ -7048,7 +7044,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 slg_la,
                                 s_lut_lo,
                                 1,
@@ -7058,7 +7054,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 slg_la,
                                 s_lut_lo,
                                 2,
@@ -7068,7 +7064,7 @@ def _p8k_m16_w1_4w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 slg_la,
                                 s_lut_lo,
                                 3,
@@ -7124,7 +7120,7 @@ def _p8k_m16_w1_4w_kloop(
                                         )
                                     )
                                 )
-                                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                     slg_lb,
                                     s_lut_lo,
                                     0,
@@ -7134,7 +7130,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                     slg_lb,
                                     s_lut_lo,
                                     1,
@@ -7144,7 +7140,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                     slg_lb,
                                     s_lut_lo,
                                     2,
@@ -7154,7 +7150,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                     slg_lb,
                                     s_lut_lo,
                                     3,
@@ -7200,7 +7196,7 @@ def _p8k_m16_w1_4w_kloop(
                                     g_acc[ii] = out_g[ii]
                             if cutlass.const_expr(gated):
                                 sbu = sbg + u_stride
-                                slu_la, slu_lb = bvt33_load_n32k64_const(
+                                slu_la, slu_lb = bvt_load_n32k64_const(
                                     sbu + Int64(lo_off),
                                     lane,
                                     r_lo,
@@ -7219,7 +7215,7 @@ def _p8k_m16_w1_4w_kloop(
                                         )
                                     )
                                 )
-                                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                     slu_la,
                                     s_lut_lo,
                                     0,
@@ -7229,7 +7225,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                     slu_la,
                                     s_lut_lo,
                                     1,
@@ -7239,7 +7235,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                     slu_la,
                                     s_lut_lo,
                                     2,
@@ -7249,7 +7245,7 @@ def _p8k_m16_w1_4w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                     slu_la,
                                     s_lut_lo,
                                     3,
@@ -7303,7 +7299,7 @@ def _p8k_m16_w1_4w_kloop(
                                         )
                                     )
                                     a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr1)
-                                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                         slu_lb,
                                         s_lut_lo,
                                         0,
@@ -7313,7 +7309,7 @@ def _p8k_m16_w1_4w_kloop(
                                         sign_xor_mode,
                                         rate_s_bits_packed=rate_s_bits_packed,
                                     )
-                                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                         slu_lb,
                                         s_lut_lo,
                                         1,
@@ -7323,7 +7319,7 @@ def _p8k_m16_w1_4w_kloop(
                                         sign_xor_mode,
                                         rate_s_bits_packed=rate_s_bits_packed,
                                     )
-                                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                         slu_lb,
                                         s_lut_lo,
                                         2,
@@ -7333,7 +7329,7 @@ def _p8k_m16_w1_4w_kloop(
                                         sign_xor_mode,
                                         rate_s_bits_packed=rate_s_bits_packed,
                                     )
-                                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                         slu_lb,
                                         s_lut_lo,
                                         3,
@@ -7423,19 +7419,19 @@ def _p8k_m16_w1_4w_kloop(
                 a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
                 sfa = sfa4 >> Uint32(ks * 8)
                 tg = w1_base_e + (Int64(n32_g) * Int64(n_k32) + Int64(k32)) * sb32
-                slg = bvt33_load_slice_4x32_const(
+                slg = bvt_load_slice_4x32_const(
                     tg + ring_hi_off, t4, r_hi, l2_policy, use_noalloc
                 )
-                b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                b00, b01 = bvt_unpack_4x32_qmma_ni(
                     slg, s_pair, 0, r_hi, lut_entries, sign_xor_mode
                 )
-                b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                b10, b11 = bvt_unpack_4x32_qmma_ni(
                     slg, s_pair, 1, r_hi, lut_entries, sign_xor_mode
                 )
-                b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                b20, b21 = bvt_unpack_4x32_qmma_ni(
                     slg, s_pair, 2, r_hi, lut_entries, sign_xor_mode
                 )
-                b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                b30, b31 = bvt_unpack_4x32_qmma_ni(
                     slg, s_pair, 3, r_hi, lut_entries, sign_xor_mode
                 )
                 out_g = b33_mma_4x_e4m3_sfb127(
@@ -7472,19 +7468,19 @@ def _p8k_m16_w1_4w_kloop(
                 for ii in cutlass.range_constexpr(16):
                     g_acc[ii] = out_g[ii]
                 if cutlass.const_expr(is_d2):
-                    slg_lo = bvt33_load_slice_4x32_const(
+                    slg_lo = bvt_load_slice_4x32_const(
                         tg + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                     )
-                    b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                    b00, b01 = bvt_unpack_4x32_qmma_ni(
                         slg_lo, s_lut_lo, 0, r_lo, lut_entries, sign_xor_mode
                     )
-                    b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                    b10, b11 = bvt_unpack_4x32_qmma_ni(
                         slg_lo, s_lut_lo, 1, r_lo, lut_entries, sign_xor_mode
                     )
-                    b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                    b20, b21 = bvt_unpack_4x32_qmma_ni(
                         slg_lo, s_lut_lo, 2, r_lo, lut_entries, sign_xor_mode
                     )
-                    b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                    b30, b31 = bvt_unpack_4x32_qmma_ni(
                         slg_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                     )
                     out_g = b33_mma_4x_e4m3_sfb_const(
@@ -7523,19 +7519,19 @@ def _p8k_m16_w1_4w_kloop(
                         g_acc[ii] = out_g[ii]
                 if cutlass.const_expr(gated):
                     tu = w1_base_e + (Int64(n32_u) * Int64(n_k32) + Int64(k32)) * sb32
-                    slu = bvt33_load_slice_4x32_const(
+                    slu = bvt_load_slice_4x32_const(
                         tu + ring_hi_off, t4, r_hi, l2_policy, use_noalloc
                     )
-                    b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                    b00, b01 = bvt_unpack_4x32_qmma_ni(
                         slu, s_pair, 0, r_hi, lut_entries, sign_xor_mode
                     )
-                    b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                    b10, b11 = bvt_unpack_4x32_qmma_ni(
                         slu, s_pair, 1, r_hi, lut_entries, sign_xor_mode
                     )
-                    b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                    b20, b21 = bvt_unpack_4x32_qmma_ni(
                         slu, s_pair, 2, r_hi, lut_entries, sign_xor_mode
                     )
-                    b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                    b30, b31 = bvt_unpack_4x32_qmma_ni(
                         slu, s_pair, 3, r_hi, lut_entries, sign_xor_mode
                     )
                     out_u = b33_mma_4x_e4m3_sfb127(
@@ -7572,19 +7568,19 @@ def _p8k_m16_w1_4w_kloop(
                     for ii in cutlass.range_constexpr(16):
                         u_acc[ii] = out_u[ii]
                     if cutlass.const_expr(is_d2):
-                        slu_lo = bvt33_load_slice_4x32_const(
+                        slu_lo = bvt_load_slice_4x32_const(
                             tu + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                         )
-                        b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                        b00, b01 = bvt_unpack_4x32_qmma_ni(
                             slu_lo, s_lut_lo, 0, r_lo, lut_entries, sign_xor_mode
                         )
-                        b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                        b10, b11 = bvt_unpack_4x32_qmma_ni(
                             slu_lo, s_lut_lo, 1, r_lo, lut_entries, sign_xor_mode
                         )
-                        b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                        b20, b21 = bvt_unpack_4x32_qmma_ni(
                             slu_lo, s_lut_lo, 2, r_lo, lut_entries, sign_xor_mode
                         )
-                        b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                        b30, b31 = bvt_unpack_4x32_qmma_ni(
                             slu_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                         )
                         out_u = b33_mma_4x_e4m3_sfb_const(
@@ -7651,15 +7647,15 @@ def _p8k_m16_w1_4w_kloop(
             w1_base_e
             + (Int64(w_n16_u0 + Int32(1)) * Int64(n_k128) + Int64(k128)) * sb_bytes
         )
-        rg0 = bvt33_load_raw_const(addr_g0, lane, r_hi, l2_policy, use_noalloc)
-        rg1 = bvt33_load_raw_const(addr_g1, lane, r_hi, l2_policy, use_noalloc)
+        rg0 = bvt_load_raw_const(addr_g0, lane, r_hi, l2_policy, use_noalloc)
+        rg1 = bvt_load_raw_const(addr_g1, lane, r_hi, l2_policy, use_noalloc)
         ru0 = (
-            bvt33_load_raw_const(addr_u0, lane, r_hi, l2_policy, use_noalloc)
+            bvt_load_raw_const(addr_u0, lane, r_hi, l2_policy, use_noalloc)
             if cutlass.const_expr(gated)
             else rg0
         )
         ru1 = (
-            bvt33_load_raw_const(addr_u1, lane, r_hi, l2_policy, use_noalloc)
+            bvt_load_raw_const(addr_u1, lane, r_hi, l2_policy, use_noalloc)
             if cutlass.const_expr(gated)
             else rg1
         )
@@ -7679,18 +7675,18 @@ def _p8k_m16_w1_4w_kloop(
             )
             a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
             sfa = sfa4 >> Uint32(ks * 8)
-            wp0, wp1 = bvt33_extract_ks_pair8k_const(rg0, ks, r_hi, sign_xor_mode)
-            wp2, wp3 = bvt33_extract_ks_pair8k_const(rg1, ks, r_hi, sign_xor_mode)
-            b00, b01 = bvt33_unpack_qmma_pair8k(
+            wp0, wp1 = bvt_extract_ks_pair8k_const(rg0, ks, r_hi, sign_xor_mode)
+            wp2, wp3 = bvt_extract_ks_pair8k_const(rg1, ks, r_hi, sign_xor_mode)
+            b00, b01 = bvt_unpack_qmma_pair8k(
                 wp0, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b10, b11 = bvt33_unpack_qmma_pair8k(
+            b10, b11 = bvt_unpack_qmma_pair8k(
                 wp1, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b20, b21 = bvt33_unpack_qmma_pair8k(
+            b20, b21 = bvt_unpack_qmma_pair8k(
                 wp2, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b30, b31 = bvt33_unpack_qmma_pair8k(
+            b30, b31 = bvt_unpack_qmma_pair8k(
                 wp3, s_pair, r_hi, lut_entries, sign_xor_mode
             )
             out_g = b33_mma_4x_e4m3_sfb127(
@@ -7727,18 +7723,18 @@ def _p8k_m16_w1_4w_kloop(
             for ii in cutlass.range_constexpr(16):
                 g_acc[ii] = out_g[ii]
             if cutlass.const_expr(gated):
-                wp0, wp1 = bvt33_extract_ks_pair8k_const(ru0, ks, r_hi, sign_xor_mode)
-                wp2, wp3 = bvt33_extract_ks_pair8k_const(ru1, ks, r_hi, sign_xor_mode)
-                b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, wp1 = bvt_extract_ks_pair8k_const(ru0, ks, r_hi, sign_xor_mode)
+                wp2, wp3 = bvt_extract_ks_pair8k_const(ru1, ks, r_hi, sign_xor_mode)
+                b00, b01 = bvt_unpack_qmma_pair8k(
                     wp0, s_pair, r_hi, lut_entries, sign_xor_mode
                 )
-                b10, b11 = bvt33_unpack_qmma_pair8k(
+                b10, b11 = bvt_unpack_qmma_pair8k(
                     wp1, s_pair, r_hi, lut_entries, sign_xor_mode
                 )
-                b20, b21 = bvt33_unpack_qmma_pair8k(
+                b20, b21 = bvt_unpack_qmma_pair8k(
                     wp2, s_pair, r_hi, lut_entries, sign_xor_mode
                 )
-                b30, b31 = bvt33_unpack_qmma_pair8k(
+                b30, b31 = bvt_unpack_qmma_pair8k(
                     wp3, s_pair, r_hi, lut_entries, sign_xor_mode
                 )
                 out_u = b33_mma_4x_e4m3_sfb127(
@@ -7775,21 +7771,21 @@ def _p8k_m16_w1_4w_kloop(
                 for ii in cutlass.range_constexpr(16):
                     u_acc[ii] = out_u[ii]
         if cutlass.const_expr(is_d2):
-            rg0_lo = bvt33_load_raw_const(
+            rg0_lo = bvt_load_raw_const(
                 addr_g0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
-            rg1_lo = bvt33_load_raw_const(
+            rg1_lo = bvt_load_raw_const(
                 addr_g1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             ru0_lo = (
-                bvt33_load_raw_const(
+                bvt_load_raw_const(
                     addr_u0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
                 )
                 if cutlass.const_expr(gated)
                 else rg0_lo
             )
             ru1_lo = (
-                bvt33_load_raw_const(
+                bvt_load_raw_const(
                     addr_u1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
                 )
                 if cutlass.const_expr(gated)
@@ -7803,22 +7799,18 @@ def _p8k_m16_w1_4w_kloop(
                 )
                 a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
                 sfa = sfa4 >> Uint32(ks * 8)
-                wp0, wp1 = bvt33_extract_ks_pair8k_const(
-                    rg0_lo, ks, r_lo, sign_xor_mode
-                )
-                wp2, wp3 = bvt33_extract_ks_pair8k_const(
-                    rg1_lo, ks, r_lo, sign_xor_mode
-                )
-                b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, wp1 = bvt_extract_ks_pair8k_const(rg0_lo, ks, r_lo, sign_xor_mode)
+                wp2, wp3 = bvt_extract_ks_pair8k_const(rg1_lo, ks, r_lo, sign_xor_mode)
+                b00, b01 = bvt_unpack_qmma_pair8k(
                     wp0, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b10, b11 = bvt33_unpack_qmma_pair8k(
+                b10, b11 = bvt_unpack_qmma_pair8k(
                     wp1, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b20, b21 = bvt33_unpack_qmma_pair8k(
+                b20, b21 = bvt_unpack_qmma_pair8k(
                     wp2, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b30, b31 = bvt33_unpack_qmma_pair8k(
+                b30, b31 = bvt_unpack_qmma_pair8k(
                     wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
                 out_g = b33_mma_4x_e4m3_sfb_const(
@@ -7856,22 +7848,22 @@ def _p8k_m16_w1_4w_kloop(
                 for ii in cutlass.range_constexpr(16):
                     g_acc[ii] = out_g[ii]
                 if cutlass.const_expr(gated):
-                    wp0, wp1 = bvt33_extract_ks_pair8k_const(
+                    wp0, wp1 = bvt_extract_ks_pair8k_const(
                         ru0_lo, ks, r_lo, sign_xor_mode
                     )
-                    wp2, wp3 = bvt33_extract_ks_pair8k_const(
+                    wp2, wp3 = bvt_extract_ks_pair8k_const(
                         ru1_lo, ks, r_lo, sign_xor_mode
                     )
-                    b00, b01 = bvt33_unpack_qmma_pair8k(
+                    b00, b01 = bvt_unpack_qmma_pair8k(
                         wp0, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                     )
-                    b10, b11 = bvt33_unpack_qmma_pair8k(
+                    b10, b11 = bvt_unpack_qmma_pair8k(
                         wp1, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                     )
-                    b20, b21 = bvt33_unpack_qmma_pair8k(
+                    b20, b21 = bvt_unpack_qmma_pair8k(
                         wp2, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                     )
-                    b30, b31 = bvt33_unpack_qmma_pair8k(
+                    b30, b31 = bvt_unpack_qmma_pair8k(
                         wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                     )
                     out_u = b33_mma_4x_e4m3_sfb_const(
@@ -7912,7 +7904,7 @@ def _p8k_m16_w1_4w_kloop(
         k128 = k128 + Int32(1)
 
 
-class Bvt33M16W1Fused4WarpKernel:
+class BvtM16W1Fused4WarpKernel:
     """4-warp (128T) fused Gate+Up M16W1 (4 CTAs/SM @ 128 regs, 14.3 KiB SMEM, 0 spills!)."""
 
     max_rregcount = 128
@@ -8029,7 +8021,7 @@ class Bvt33M16W1Fused4WarpKernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 128, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -8101,7 +8093,7 @@ class Bvt33M16W1Fused4WarpKernel:
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate != loaded_rate:
-                        bvt33_load_codebook_smem_v4_n(
+                        bvt_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate, tid, 128, self.lut_entries
                         )
                         loaded_rate = rate
@@ -8646,7 +8638,7 @@ def _p8k_m16_w1_8w_kloop(
         cur_raw_8w = cute.make_rmem_tensor((n_words,), Uint32)
         if cutlass.const_expr(exact_k128 and (not is_d2)):
             if valid_n:
-                r0_init = bvt33_ldg_n32k64_raw(
+                r0_init = bvt_ldg_n32k64_raw(
                     row_base_8w, lane, r_hi, l2_policy, use_noalloc, False
                 )
                 for wi in cutlass.range_constexpr(n_words):
@@ -8678,10 +8670,10 @@ def _p8k_m16_w1_8w_kloop(
             if cutlass.const_expr(exact_k128 and (not is_d2)):
                 if valid_n:
                     k64_0 = k128 << Int32(1)
-                    sl0_a, sl0_b = bvt33_halo_n32k64_const(
+                    sl0_a, sl0_b = bvt_halo_n32k64_const(
                         tuple(cur_raw_8w[wi] for wi in range(n_words)), lane, r_hi
                     )
-                    raw1 = bvt33_ldg_n32k64_raw(
+                    raw1 = bvt_ldg_n32k64_raw(
                         row_base_8w + Int64(k64_0 + Int32(1)) * sb64,
                         lane,
                         r_hi,
@@ -8697,7 +8689,7 @@ def _p8k_m16_w1_8w_kloop(
                             + (((Int32(0) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         0,
@@ -8707,7 +8699,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         1,
@@ -8717,7 +8709,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         2,
@@ -8727,7 +8719,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         3,
@@ -8778,7 +8770,7 @@ def _p8k_m16_w1_8w_kloop(
                             + (((Int32(2) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         0,
@@ -8788,7 +8780,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         1,
@@ -8798,7 +8790,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         2,
@@ -8808,7 +8800,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         3,
@@ -8852,9 +8844,9 @@ def _p8k_m16_w1_8w_kloop(
                     for ii in cutlass.range_constexpr(16):
                         acc[ii] = out_d[ii]
                     # half=1: issue k128+1 (k64_0+2) into dead cur_raw_8w regs immediately after halo(raw1)!
-                    sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+                    sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
                     if k128 + Int32(1) < n_k128_c:
-                        r_nxt_8w = bvt33_ldg_n32k64_raw(
+                        r_nxt_8w = bvt_ldg_n32k64_raw(
                             row_base_8w + Int64(k64_0 + Int32(2)) * sb64,
                             lane,
                             r_hi,
@@ -8872,7 +8864,7 @@ def _p8k_m16_w1_8w_kloop(
                             + (((Int32(4) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         0,
@@ -8882,7 +8874,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         1,
@@ -8892,7 +8884,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         2,
@@ -8902,7 +8894,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         3,
@@ -8953,7 +8945,7 @@ def _p8k_m16_w1_8w_kloop(
                             + (((Int32(6) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         0,
@@ -8963,7 +8955,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         1,
@@ -8973,7 +8965,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         2,
@@ -8983,7 +8975,7 @@ def _p8k_m16_w1_8w_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         3,
@@ -9034,7 +9026,7 @@ def _p8k_m16_w1_8w_kloop(
                             w1_base_e
                             + (Int64(n32_0) * Int64(n_k64) + Int64(k64)) * sb64
                         )
-                        sl_a, sl_b = bvt33_load_n32k64_const(
+                        sl_a, sl_b = bvt_load_n32k64_const(
                             tp, lane, r_hi, l2_policy, use_noalloc, False
                         )
                         ks0 = half * 2
@@ -9046,7 +9038,7 @@ def _p8k_m16_w1_8w_kloop(
                                 + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))
                             )
                         )
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                        b00, b01 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             0,
@@ -9056,7 +9048,7 @@ def _p8k_m16_w1_8w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                        b10, b11 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             1,
@@ -9066,7 +9058,7 @@ def _p8k_m16_w1_8w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                        b20, b21 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             2,
@@ -9076,7 +9068,7 @@ def _p8k_m16_w1_8w_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                        b30, b31 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             3,
@@ -9133,7 +9125,7 @@ def _p8k_m16_w1_8w_kloop(
                                     )
                                 )
                             )
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 0,
@@ -9143,7 +9135,7 @@ def _p8k_m16_w1_8w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 1,
@@ -9153,7 +9145,7 @@ def _p8k_m16_w1_8w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 2,
@@ -9163,7 +9155,7 @@ def _p8k_m16_w1_8w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 3,
@@ -9207,7 +9199,7 @@ def _p8k_m16_w1_8w_kloop(
                             for ii in cutlass.range_constexpr(16):
                                 acc[ii] = out_d[ii]
                         if cutlass.const_expr(is_d2):
-                            sl_la, sl_lb = bvt33_load_n32k64_const(
+                            sl_la, sl_lb = bvt_load_n32k64_const(
                                 tp + Int64(lo_off),
                                 lane,
                                 r_lo,
@@ -9226,7 +9218,7 @@ def _p8k_m16_w1_8w_kloop(
                                     )
                                 )
                             )
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 0,
@@ -9236,7 +9228,7 @@ def _p8k_m16_w1_8w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 1,
@@ -9246,7 +9238,7 @@ def _p8k_m16_w1_8w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 2,
@@ -9256,7 +9248,7 @@ def _p8k_m16_w1_8w_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 3,
@@ -9312,7 +9304,7 @@ def _p8k_m16_w1_8w_kloop(
                                         )
                                     )
                                 )
-                                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     0,
@@ -9322,7 +9314,7 @@ def _p8k_m16_w1_8w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     1,
@@ -9332,7 +9324,7 @@ def _p8k_m16_w1_8w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     2,
@@ -9342,7 +9334,7 @@ def _p8k_m16_w1_8w_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     3,
@@ -9431,19 +9423,19 @@ def _p8k_m16_w1_8w_kloop(
                 a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
                 sfa = sfa4 >> Uint32(ks * 8)
                 tp = w1_base_e + (Int64(n32_0) * Int64(n_k32) + Int64(k32)) * sb32
-                sl = bvt33_load_slice_4x32_const(
+                sl = bvt_load_slice_4x32_const(
                     tp + ring_hi_off, t4, r_hi, l2_policy, use_noalloc
                 )
-                b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                b00, b01 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 0, r_hi, lut_entries, sign_xor_mode
                 )
-                b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                b10, b11 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 1, r_hi, lut_entries, sign_xor_mode
                 )
-                b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                b20, b21 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 2, r_hi, lut_entries, sign_xor_mode
                 )
-                b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                b30, b31 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 3, r_hi, lut_entries, sign_xor_mode
                 )
                 out_d = b33_mma_4x_e4m3_sfb127(
@@ -9480,19 +9472,19 @@ def _p8k_m16_w1_8w_kloop(
                 for ii in cutlass.range_constexpr(16):
                     acc[ii] = out_d[ii]
                 if cutlass.const_expr(is_d2):
-                    sl_lo = bvt33_load_slice_4x32_const(
+                    sl_lo = bvt_load_slice_4x32_const(
                         tp + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                     )
-                    b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                    b00, b01 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 0, r_lo, lut_entries, sign_xor_mode
                     )
-                    b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                    b10, b11 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 1, r_lo, lut_entries, sign_xor_mode
                     )
-                    b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                    b20, b21 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 2, r_lo, lut_entries, sign_xor_mode
                     )
-                    b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                    b30, b31 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                     )
                     out_d = b33_mma_4x_e4m3_sfb_const(
@@ -9554,8 +9546,8 @@ def _p8k_m16_w1_8w_kloop(
             w1_base_e
             + (Int64(w_n16_0 + Int32(1)) * Int64(n_k128) + Int64(k128)) * sb_bytes
         )
-        r0 = bvt33_load_raw_const(addr0, lane, r_hi, l2_policy, use_noalloc)
-        r1 = bvt33_load_raw_const(addr1, lane, r_hi, l2_policy, use_noalloc)
+        r0 = bvt_load_raw_const(addr0, lane, r_hi, l2_policy, use_noalloc)
+        r1 = bvt_load_raw_const(addr1, lane, r_hi, l2_policy, use_noalloc)
         if k128 + Int32(1) < n_k128:
             b3_cp_async_wait(1)
         else:
@@ -9572,18 +9564,18 @@ def _p8k_m16_w1_8w_kloop(
             )
             a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
             sfa = sfa4 >> Uint32(ks * 8)
-            wp0, wp1 = bvt33_extract_ks_pair8k_const(r0, ks, r_hi, sign_xor_mode)
-            wp2, wp3 = bvt33_extract_ks_pair8k_const(r1, ks, r_hi, sign_xor_mode)
-            b00, b01 = bvt33_unpack_qmma_pair8k(
+            wp0, wp1 = bvt_extract_ks_pair8k_const(r0, ks, r_hi, sign_xor_mode)
+            wp2, wp3 = bvt_extract_ks_pair8k_const(r1, ks, r_hi, sign_xor_mode)
+            b00, b01 = bvt_unpack_qmma_pair8k(
                 wp0, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b10, b11 = bvt33_unpack_qmma_pair8k(
+            b10, b11 = bvt_unpack_qmma_pair8k(
                 wp1, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b20, b21 = bvt33_unpack_qmma_pair8k(
+            b20, b21 = bvt_unpack_qmma_pair8k(
                 wp2, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b30, b31 = bvt33_unpack_qmma_pair8k(
+            b30, b31 = bvt_unpack_qmma_pair8k(
                 wp3, s_pair, r_hi, lut_entries, sign_xor_mode
             )
             out_d = b33_mma_4x_e4m3_sfb127(
@@ -9620,10 +9612,10 @@ def _p8k_m16_w1_8w_kloop(
             for ii in cutlass.range_constexpr(16):
                 acc[ii] = out_d[ii]
         if cutlass.const_expr(is_d2):
-            r0_lo = bvt33_load_raw_const(
+            r0_lo = bvt_load_raw_const(
                 addr0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
-            r1_lo = bvt33_load_raw_const(
+            r1_lo = bvt_load_raw_const(
                 addr1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
@@ -9634,18 +9626,18 @@ def _p8k_m16_w1_8w_kloop(
                 )
                 a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
                 sfa = sfa4 >> Uint32(ks * 8)
-                wp0, wp1 = bvt33_extract_ks_pair8k_const(r0_lo, ks, r_lo, sign_xor_mode)
-                wp2, wp3 = bvt33_extract_ks_pair8k_const(r1_lo, ks, r_lo, sign_xor_mode)
-                b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, wp1 = bvt_extract_ks_pair8k_const(r0_lo, ks, r_lo, sign_xor_mode)
+                wp2, wp3 = bvt_extract_ks_pair8k_const(r1_lo, ks, r_lo, sign_xor_mode)
+                b00, b01 = bvt_unpack_qmma_pair8k(
                     wp0, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b10, b11 = bvt33_unpack_qmma_pair8k(
+                b10, b11 = bvt_unpack_qmma_pair8k(
                     wp1, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b20, b21 = bvt33_unpack_qmma_pair8k(
+                b20, b21 = bvt_unpack_qmma_pair8k(
                     wp2, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b30, b31 = bvt33_unpack_qmma_pair8k(
+                b30, b31 = bvt_unpack_qmma_pair8k(
                     wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
                 out_d = b33_mma_4x_e4m3_sfb_const(
@@ -9686,7 +9678,7 @@ def _p8k_m16_w1_8w_kloop(
         k128 = k128 + Int32(1)
 
 
-class Bvt33M16W1Fused8WarpKernel:
+class BvtM16W1Fused8WarpKernel:
     """8-warp (256T) Gate||Up parallel M16W1 (2 CTAs/SM @ 128 regs, 16.5 KiB SMEM, 0 spills!)."""
 
     max_rregcount = 128
@@ -9801,7 +9793,7 @@ class Bvt33M16W1Fused8WarpKernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 256, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -9863,7 +9855,7 @@ class Bvt33M16W1Fused8WarpKernel:
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate != loaded_rate:
-                        bvt33_load_codebook_smem_v4_n(
+                        bvt_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate, tid, 256, self.lut_entries
                         )
                         loaded_rate = rate
@@ -10324,7 +10316,7 @@ def _p8k_m16_w2_kloop(
             else w2_base_e
         )
         cur_w2 = (
-            bvt33_ldg_n32k64_raw(row_base_w2, lane, r_hi, l2_policy, use_noalloc, False)
+            bvt_ldg_n32k64_raw(row_base_w2, lane, r_hi, l2_policy, use_noalloc, False)
             if cutlass.const_expr(exact_k128 and (not is_d2))
             else ()
         )
@@ -10356,7 +10348,7 @@ def _p8k_m16_w2_kloop(
             if cutlass.const_expr(exact_k128 and (not is_d2)):
                 if cutlass.const_expr(int(n_n32_max) == 0) or valid_n:
                     k64_0 = k128 << Int32(1)
-                    sl0_a, sl0_b = bvt33_halo_n32k64_const(cur_w2, lane, r_hi)
+                    sl0_a, sl0_b = bvt_halo_n32k64_const(cur_w2, lane, r_hi)
                     a0, a1, a2, a3 = b3_ldmatrix_x4(
                         s_a
                         + Uint32(
@@ -10365,7 +10357,7 @@ def _p8k_m16_w2_kloop(
                             + (((Int32(0) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         0,
@@ -10375,7 +10367,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         1,
@@ -10385,7 +10377,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         2,
@@ -10395,7 +10387,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl0_a,
                         s_pair,
                         3,
@@ -10439,7 +10431,7 @@ def _p8k_m16_w2_kloop(
                     for ii in cutlass.range_constexpr(16):
                         d_acc[ii] = out_d[ii]
                     # Issue k64_0+1 right after sl0_a is dead (hides across sl0_b MMAs, 0 B stack spills!)
-                    raw1 = bvt33_ldg_n32k64_raw(
+                    raw1 = bvt_ldg_n32k64_raw(
                         row_base_w2 + Int64(k64_0 + Int32(1)) * sb64,
                         lane,
                         r_hi,
@@ -10455,7 +10447,7 @@ def _p8k_m16_w2_kloop(
                             + (((Int32(2) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         0,
@@ -10465,7 +10457,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         1,
@@ -10475,7 +10467,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         2,
@@ -10485,7 +10477,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl0_b,
                         s_pair,
                         3,
@@ -10529,7 +10521,7 @@ def _p8k_m16_w2_kloop(
                     for ii in cutlass.range_constexpr(16):
                         d_acc[ii] = out_d[ii]
                     # half=1: halo raw1 -> consume sl1_a -> issue k128+1 (k64_0+2) into dead cur_raw_w2 regs!
-                    sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, r_hi)
+                    sl1_a, sl1_b = bvt_halo_n32k64_const(raw1, lane, r_hi)
                     a0, a1, a2, a3 = b3_ldmatrix_x4(
                         s_a
                         + Uint32(
@@ -10538,7 +10530,7 @@ def _p8k_m16_w2_kloop(
                             + (((Int32(4) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         0,
@@ -10548,7 +10540,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         1,
@@ -10558,7 +10550,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         2,
@@ -10568,7 +10560,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_a,
                         s_pair,
                         3,
@@ -10614,7 +10606,7 @@ def _p8k_m16_w2_kloop(
                     kn = (
                         (k64_0 + Int32(2)) if (k128 + Int32(1) < n_k128_c) else Int32(0)
                     )
-                    cur_w2 = bvt33_ldg_n32k64_raw(
+                    cur_w2 = bvt_ldg_n32k64_raw(
                         row_base_w2 + Int64(kn) * sb64,
                         lane,
                         r_hi,
@@ -10630,7 +10622,7 @@ def _p8k_m16_w2_kloop(
                             + (((Int32(6) + ld_c_hi) ^ ld_swz) << Int32(4))
                         )
                     )
-                    b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                    b00, b01 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         0,
@@ -10640,7 +10632,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                    b10, b11 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         1,
@@ -10650,7 +10642,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                    b20, b21 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         2,
@@ -10660,7 +10652,7 @@ def _p8k_m16_w2_kloop(
                         sign_xor_mode,
                         rate_s_bits_packed=rate_s_bits_packed,
                     )
-                    b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                    b30, b31 = bvt_unpack_n32k64_qmma_ni(
                         sl1_b,
                         s_pair,
                         3,
@@ -10711,7 +10703,7 @@ def _p8k_m16_w2_kloop(
                             w2_base_e
                             + (Int64(n32_0) * Int64(n_k64) + Int64(k64)) * sb64
                         )
-                        sl_a, sl_b = bvt33_load_n32k64_const(
+                        sl_a, sl_b = bvt_load_n32k64_const(
                             tp, lane, r_hi, l2_policy, use_noalloc, False
                         )
                         ks0 = half * 2
@@ -10723,7 +10715,7 @@ def _p8k_m16_w2_kloop(
                                 + (((Int32(ks0 * 2) + ld_c_hi) ^ ld_swz) << Int32(4))
                             )
                         )
-                        b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                        b00, b01 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             0,
@@ -10733,7 +10725,7 @@ def _p8k_m16_w2_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                        b10, b11 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             1,
@@ -10743,7 +10735,7 @@ def _p8k_m16_w2_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                        b20, b21 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             2,
@@ -10753,7 +10745,7 @@ def _p8k_m16_w2_kloop(
                             sign_xor_mode,
                             rate_s_bits_packed=rate_s_bits_packed,
                         )
-                        b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                        b30, b31 = bvt_unpack_n32k64_qmma_ni(
                             sl_a,
                             s_pair,
                             3,
@@ -10810,7 +10802,7 @@ def _p8k_m16_w2_kloop(
                                     )
                                 )
                             )
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 0,
@@ -10820,7 +10812,7 @@ def _p8k_m16_w2_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 1,
@@ -10830,7 +10822,7 @@ def _p8k_m16_w2_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 2,
@@ -10840,7 +10832,7 @@ def _p8k_m16_w2_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 sl_b,
                                 s_pair,
                                 3,
@@ -10884,7 +10876,7 @@ def _p8k_m16_w2_kloop(
                             for ii in cutlass.range_constexpr(16):
                                 d_acc[ii] = out_d[ii]
                         if cutlass.const_expr(is_d2):
-                            sl_la, sl_lb = bvt33_load_n32k64_const(
+                            sl_la, sl_lb = bvt_load_n32k64_const(
                                 tp + Int64(lo_off),
                                 lane,
                                 r_lo,
@@ -10903,7 +10895,7 @@ def _p8k_m16_w2_kloop(
                                     )
                                 )
                             )
-                            b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                            b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 0,
@@ -10913,7 +10905,7 @@ def _p8k_m16_w2_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                            b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 1,
@@ -10923,7 +10915,7 @@ def _p8k_m16_w2_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                            b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 2,
@@ -10933,7 +10925,7 @@ def _p8k_m16_w2_kloop(
                                 sign_xor_mode,
                                 rate_s_bits_packed=rate_s_bits_packed,
                             )
-                            b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                            b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                 sl_la,
                                 s_lut_lo,
                                 3,
@@ -10989,7 +10981,7 @@ def _p8k_m16_w2_kloop(
                                         )
                                     )
                                 )
-                                b00, b01 = bvt33_unpack_n32k64_qmma_ni(
+                                b00, b01 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     0,
@@ -10999,7 +10991,7 @@ def _p8k_m16_w2_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b10, b11 = bvt33_unpack_n32k64_qmma_ni(
+                                b10, b11 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     1,
@@ -11009,7 +11001,7 @@ def _p8k_m16_w2_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b20, b21 = bvt33_unpack_n32k64_qmma_ni(
+                                b20, b21 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     2,
@@ -11019,7 +11011,7 @@ def _p8k_m16_w2_kloop(
                                     sign_xor_mode,
                                     rate_s_bits_packed=rate_s_bits_packed,
                                 )
-                                b30, b31 = bvt33_unpack_n32k64_qmma_ni(
+                                b30, b31 = bvt_unpack_n32k64_qmma_ni(
                                     sl_lb,
                                     s_lut_lo,
                                     3,
@@ -11109,19 +11101,19 @@ def _p8k_m16_w2_kloop(
                 a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
                 sfa = sfa4 >> Uint32(ks * 8)
                 tp = w2_base_e + (Int64(n32_0) * Int64(n_k32) + Int64(k32)) * sb32
-                sl = bvt33_load_slice_4x32_const(
+                sl = bvt_load_slice_4x32_const(
                     tp + ring_hi_off, t4, r_hi, l2_policy, use_noalloc
                 )
-                b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                b00, b01 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 0, r_hi, lut_entries, sign_xor_mode
                 )
-                b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                b10, b11 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 1, r_hi, lut_entries, sign_xor_mode
                 )
-                b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                b20, b21 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 2, r_hi, lut_entries, sign_xor_mode
                 )
-                b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                b30, b31 = bvt_unpack_4x32_qmma_ni(
                     sl, s_pair, 3, r_hi, lut_entries, sign_xor_mode
                 )
                 out_d = b33_mma_4x_e4m3_sfb127(
@@ -11158,19 +11150,19 @@ def _p8k_m16_w2_kloop(
                 for ii in cutlass.range_constexpr(16):
                     d_acc[ii] = out_d[ii]
                 if cutlass.const_expr(is_d2):
-                    sl_lo = bvt33_load_slice_4x32_const(
+                    sl_lo = bvt_load_slice_4x32_const(
                         tp + ring_lo_off, t4, r_lo, l2_policy, use_noalloc
                     )
-                    b00, b01 = bvt33_unpack_4x32_qmma_ni(
+                    b00, b01 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 0, r_lo, lut_entries, sign_xor_mode
                     )
-                    b10, b11 = bvt33_unpack_4x32_qmma_ni(
+                    b10, b11 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 1, r_lo, lut_entries, sign_xor_mode
                     )
-                    b20, b21 = bvt33_unpack_4x32_qmma_ni(
+                    b20, b21 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 2, r_lo, lut_entries, sign_xor_mode
                     )
-                    b30, b31 = bvt33_unpack_4x32_qmma_ni(
+                    b30, b31 = bvt_unpack_4x32_qmma_ni(
                         sl_lo, s_lut_lo, 3, r_lo, lut_entries, sign_xor_mode
                     )
                     out_d = b33_mma_4x_e4m3_sfb_const(
@@ -11233,8 +11225,8 @@ def _p8k_m16_w2_kloop(
             w2_base_e
             + (Int64(w_n16_0 + Int32(1)) * Int64(n_k128) + Int64(k128)) * sb_bytes
         )
-        r0 = bvt33_load_raw_const(addr0, lane, r_hi, l2_policy, use_noalloc)
-        r1 = bvt33_load_raw_const(addr1, lane, r_hi, l2_policy, use_noalloc)
+        r0 = bvt_load_raw_const(addr0, lane, r_hi, l2_policy, use_noalloc)
+        r1 = bvt_load_raw_const(addr1, lane, r_hi, l2_policy, use_noalloc)
         if k128 + Int32(1) < n_k128:
             b3_cp_async_wait(1)
         else:
@@ -11251,18 +11243,18 @@ def _p8k_m16_w2_kloop(
             )
             a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
             sfa = sfa4 >> Uint32(ks * 8)
-            wp0, wp1 = bvt33_extract_ks_pair8k_const(r0, ks, r_hi, sign_xor_mode)
-            wp2, wp3 = bvt33_extract_ks_pair8k_const(r1, ks, r_hi, sign_xor_mode)
-            b00, b01 = bvt33_unpack_qmma_pair8k(
+            wp0, wp1 = bvt_extract_ks_pair8k_const(r0, ks, r_hi, sign_xor_mode)
+            wp2, wp3 = bvt_extract_ks_pair8k_const(r1, ks, r_hi, sign_xor_mode)
+            b00, b01 = bvt_unpack_qmma_pair8k(
                 wp0, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b10, b11 = bvt33_unpack_qmma_pair8k(
+            b10, b11 = bvt_unpack_qmma_pair8k(
                 wp1, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b20, b21 = bvt33_unpack_qmma_pair8k(
+            b20, b21 = bvt_unpack_qmma_pair8k(
                 wp2, s_pair, r_hi, lut_entries, sign_xor_mode
             )
-            b30, b31 = bvt33_unpack_qmma_pair8k(
+            b30, b31 = bvt_unpack_qmma_pair8k(
                 wp3, s_pair, r_hi, lut_entries, sign_xor_mode
             )
             out_d = b33_mma_4x_e4m3_sfb127(
@@ -11299,10 +11291,10 @@ def _p8k_m16_w2_kloop(
             for ii in cutlass.range_constexpr(16):
                 d_acc[ii] = out_d[ii]
         if cutlass.const_expr(is_d2):
-            r0_lo = bvt33_load_raw_const(
+            r0_lo = bvt_load_raw_const(
                 addr0 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
-            r1_lo = bvt33_load_raw_const(
+            r1_lo = bvt_load_raw_const(
                 addr1 + Int64(lo_off), lane, r_lo, l2_policy, use_noalloc
             )
             for ks in cutlass.range_constexpr(4):
@@ -11313,18 +11305,18 @@ def _p8k_m16_w2_kloop(
                 )
                 a0, a1, a2, a3 = b3_ldmatrix_x4(a_addr)
                 sfa = sfa4 >> Uint32(ks * 8)
-                wp0, wp1 = bvt33_extract_ks_pair8k_const(r0_lo, ks, r_lo, sign_xor_mode)
-                wp2, wp3 = bvt33_extract_ks_pair8k_const(r1_lo, ks, r_lo, sign_xor_mode)
-                b00, b01 = bvt33_unpack_qmma_pair8k(
+                wp0, wp1 = bvt_extract_ks_pair8k_const(r0_lo, ks, r_lo, sign_xor_mode)
+                wp2, wp3 = bvt_extract_ks_pair8k_const(r1_lo, ks, r_lo, sign_xor_mode)
+                b00, b01 = bvt_unpack_qmma_pair8k(
                     wp0, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b10, b11 = bvt33_unpack_qmma_pair8k(
+                b10, b11 = bvt_unpack_qmma_pair8k(
                     wp1, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b20, b21 = bvt33_unpack_qmma_pair8k(
+                b20, b21 = bvt_unpack_qmma_pair8k(
                     wp2, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
-                b30, b31 = bvt33_unpack_qmma_pair8k(
+                b30, b31 = bvt_unpack_qmma_pair8k(
                     wp3, s_lut_lo, r_lo, lut_entries, sign_xor_mode
                 )
                 out_d = b33_mma_4x_e4m3_sfb_const(
@@ -11365,7 +11357,7 @@ def _p8k_m16_w2_kloop(
         k128 = k128 + Int32(1)
 
 
-class Bvt33M16W2Kernel:
+class BvtM16W2Kernel:
     """4-warp (128T) persistent M16W2 (5 CTAs/SM @ 96 regs or 4 CTAs/SM @ 128 regs, 14.3 KiB SMEM, 0 spills!)."""
 
     max_rregcount = 96
@@ -11473,7 +11465,7 @@ class Bvt33M16W2Kernel:
         tid = Int32(tidx)
         loaded_rate = Int32(-1)
         if cutlass.const_expr(not self.per_rate_lut):
-            bvt33_load_codebook_smem_v4_n(
+            bvt_load_codebook_smem_v4_n(
                 s_pair, lut_ptr, Int32(0), tid, 128, self.lut_entries
             )
         warp = tid >> Int32(5)
@@ -11533,7 +11525,7 @@ class Bvt33M16W2Kernel:
                     b3_st_shared_i32(s_route + Uint32(tid << Int32(2)), rt)
                 if cutlass.const_expr(self.per_rate_lut):
                     if rate != loaded_rate:
-                        bvt33_load_codebook_smem_v4_n(
+                        bvt_load_codebook_smem_v4_n(
                             s_pair, lut_ptr, rate, tid, 128, self.lut_entries
                         )
                         loaded_rate = rate
@@ -11916,13 +11908,3 @@ class Bvt33M16W2Kernel:
                 cute.arch.sync_threads()
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
-
-
-BvtDecW1N8FusedSiluKernel = Bvt33DecW1N8FusedSiluKernel
-BvtDecW1N16FusedSiluKernel = Bvt33DecW1N16FusedSiluKernel
-BvtDecW1N16SplitKKernel = Bvt33DecW1N16SplitKKernel
-BvtDecW1SplitKReduceKernel = Bvt33DecW1SplitKReduceKernel
-BvtDecW2FusedH128Kernel = Bvt33DecW2FusedH128Kernel
-BvtM16W1Fused4WarpKernel = Bvt33M16W1Fused4WarpKernel
-BvtM16W1Fused8WarpKernel = Bvt33M16W1Fused8WarpKernel
-BvtM16W2Kernel = Bvt33M16W2Kernel

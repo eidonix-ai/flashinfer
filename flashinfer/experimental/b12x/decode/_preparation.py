@@ -11,10 +11,10 @@ from b12x.preparation import CompileJob, load_programs
 from b12x.preparation.types import MemoryRequirements, Plan
 
 from ._bvt_layer import (
-    Bvt33DecodeScratchLayout,
-    bvt33_decode_split_k_params,
-    compile_bvt33_decode_layer,
-    compute_bvt33_decode_scratch_layout,
+    BvtDecodeScratchLayout,
+    bvt_decode_split_k_params,
+    compile_bvt_decode_layer,
+    compute_bvt_decode_scratch_layout,
 )
 from ._tile_ar import LAMPORT_NUM_BANKS, resolve_tile_ar_transport
 from ._trellismx_layer import (
@@ -40,9 +40,7 @@ class PreparedDecodeState:
     query: DecodeLayerQuery
     config: DecodeLayerConfig
     layout: (
-        W4A8DecodeScratchLayout
-        | TrellisMXDecodeScratchLayout
-        | Bvt33DecodeScratchLayout
+        W4A8DecodeScratchLayout | TrellisMXDecodeScratchLayout | BvtDecodeScratchLayout
     )
     runner: object
     post_runner: object | None = None
@@ -61,7 +59,7 @@ def _resolve_transport(
 
 
 def _build_layout(query: DecodeLayerQuery):
-    if query.backend in ("bvt33", "bvt33_ffn"):
+    if query.backend in ("bvt", "bvt_ffn"):
         (
             fn_ctas,
             wo_sk,
@@ -70,7 +68,7 @@ def _build_layout(query: DecodeLayerQuery):
             fc1_sk,
             sh_n_step,
             max_group_rows,
-        ) = bvt33_decode_split_k_params(
+        ) = bvt_decode_split_k_params(
             max_tokens=query.max_tokens,
             hidden_size=query.hidden_size,
             local_groups=query.local_groups,
@@ -80,7 +78,7 @@ def _build_layout(query: DecodeLayerQuery):
             shared_inter=query.shared_inter,
             has_attn_fn=query.has_attn_fn,
         )
-        return compute_bvt33_decode_scratch_layout(
+        return compute_bvt_decode_scratch_layout(
             max_tokens=query.max_tokens,
             hidden_size=query.hidden_size,
             local_groups=query.local_groups,
@@ -158,7 +156,7 @@ def _build_layout(query: DecodeLayerQuery):
     )
 
 
-def _bvt33_compile_kwargs(
+def _bvt_compile_kwargs(
     query: DecodeLayerQuery,
     config: DecodeLayerConfig,
     *,
@@ -217,7 +215,7 @@ def _bvt33_compile_kwargs(
         "device_slot_selection": device_slot_selection,
         "slot_bias": slot_bias,
         "num_banks": num_banks,
-        "ffn_only": query.backend == "bvt33_ffn",
+        "ffn_only": query.backend == "bvt_ffn",
         "use_mhc": query.use_mhc,
         "use_pdl": config.use_pdl,
     }
@@ -383,8 +381,8 @@ def plan_decode_layer(
 
     def _compile_jobs(config: DecodeLayerConfig, _device) -> tuple[CompileJob, ...]:
         # Runtime rank & slot_mode allow all ranks & Lamport phases to share ONE cubin!
-        if query.backend in ("bvt33", "bvt33_ffn"):
-            bvt_kw = _bvt33_compile_kwargs(
+        if query.backend in ("bvt", "bvt_ffn"):
+            bvt_kw = _bvt_compile_kwargs(
                 query,
                 config,
                 device_slot_selection=True,
@@ -452,10 +450,10 @@ def plan_decode_layer(
         ordinal = int(device.ordinal)
         cfg = selection.config
         with cuda_device_context(ordinal):
-            if query.backend in ("bvt33", "bvt33_ffn"):
-                runner = compile_bvt33_decode_layer(
+            if query.backend in ("bvt", "bvt_ffn"):
+                runner = compile_bvt_decode_layer(
                     ordinal,
-                    **_bvt33_compile_kwargs(
+                    **_bvt_compile_kwargs(
                         query,
                         cfg,
                         device_slot_selection=device_slot_selection,

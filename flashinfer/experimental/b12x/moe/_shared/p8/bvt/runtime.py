@@ -51,14 +51,14 @@ from b12x.moe._shared.p8.bvt.kernels_decode import (
     M16_W1_4W_BASE_SMEM_U32,
     M16_W1_8W_BASE_SMEM_U32,
     M16_W2_BASE_SMEM_U32,
-    Bvt33DecW1N8FusedSiluKernel,
-    Bvt33DecW1N16FusedSiluKernel,
-    Bvt33DecW1N16SplitKKernel,
-    Bvt33DecW1SplitKReduceKernel,
-    Bvt33DecW2FusedH128Kernel,
-    Bvt33M16W1Fused4WarpKernel,
-    Bvt33M16W1Fused8WarpKernel,
-    Bvt33M16W2Kernel,
+    BvtDecW1N8FusedSiluKernel,
+    BvtDecW1N16FusedSiluKernel,
+    BvtDecW1N16SplitKKernel,
+    BvtDecW1SplitKReduceKernel,
+    BvtDecW2FusedH128Kernel,
+    BvtM16W1Fused4WarpKernel,
+    BvtM16W1Fused8WarpKernel,
+    BvtM16W2Kernel,
     _resolve_allow_dual2,
     dec_w1_n8_smem_u32,
     dec_w1_n16_smem_u32,
@@ -68,11 +68,11 @@ from b12x.moe._shared.p8.bvt.kernels_prefill import (
     WS_FC1_BASE_SMEM_U32,
     WS_FC2_1PASS_BASE_SMEM_U32,
     WS_FC2_BASE_SMEM_U32,
-    Bvt33CastF32ToBf16Kernel,
-    Bvt33WsFc1M128SiluKernel,
-    Bvt33WsFc2M128Kernel,
-    Bvt33ZeroBf16Kernel,
-    Bvt33ZeroF32Kernel,
+    BvtCastF32ToBf16Kernel,
+    BvtWsFc1M128SiluKernel,
+    BvtWsFc2M128Kernel,
+    BvtZeroBf16Kernel,
+    BvtZeroF32Kernel,
 )
 from b12x.moe._shared.p8.bvt.ops import (
     DUAL2_HI_RATE_IDS,
@@ -93,16 +93,14 @@ from b12x.moe._shared.p8.bvt.lut import (
     validate_pair8k_expert_rates,
 )
 from b12x.moe._shared.p8.bvt.tuning import (
-    BVT33_WS_F32_CHUNK_TOKENS,
-    bvt33_chunk_tokens,
-    bvt33_launch_spec,
+    BVT_WS_F32_CHUNK_TOKENS,
+    bvt_chunk_tokens,
+    bvt_launch_spec,
 )
 
-BVT33_COMPILE_VERSION = 39
-BVT_COMPILE_VERSION = BVT33_COMPILE_VERSION
+BVT_COMPILE_VERSION = 39
 _SM120_MAX_SMEM_BYTES = 99 * 1024
-BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt_programs"
-BVT_PROGRAM_FACTORY = BVT33_PROGRAM_FACTORY
+BVT_PROGRAM_FACTORY = __name__ + ":compile_bvt_programs"
 
 
 def _ptr_addr(addr: int):
@@ -213,7 +211,7 @@ def _reset_ws_f32_accum_l2(stream: cuda.CUstream) -> None:
 
 
 @dataclass(frozen=True)
-class Bvt33ProgramSpec:
+class BvtProgramSpec:
     experts: int
     hidden: int
     intermediate: int
@@ -249,7 +247,7 @@ class Bvt33ProgramSpec:
     arm: str = "auto"
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
-    is_bvt33_pair8k: bool = True
+    is_bvt_pair8k: bool = True
     mac_override: int | None = None
     grouped_tile_m: int = 64
     csf_inline_scales: bool = False
@@ -258,7 +256,7 @@ class Bvt33ProgramSpec:
 
 
 @dataclass(frozen=True)
-class Bvt33CompiledPrograms:
+class BvtCompiledPrograms:
     prep_a: object
     route_grp_16: object
     route_grp_16_zero: object
@@ -283,7 +281,7 @@ class Bvt33CompiledPrograms:
 
 
 @program_cache
-def _compile_bvt33_bundle(
+def _compile_bvt_bundle(
     experts: int,
     hidden: int,
     intermediate: int,
@@ -313,7 +311,7 @@ def _compile_bvt33_bundle(
     allow_dual2_w2: bool | None = None,
     allow_dual2_hi_w1: bool | None = None,
     allow_dual2_hi_w2: bool | None = None,
-) -> Bvt33CompiledPrograms:
+) -> BvtCompiledPrograms:
     dev_idx = int(ordinal)
     with torch.cuda.device(dev_idx):
         stream = current_cuda_stream()
@@ -390,7 +388,7 @@ def _compile_bvt33_bundle(
                 *args,
                 options=opt,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"bvt33_p8k.{name}", BVT33_COMPILE_VERSION, key
+                    f"bvt_p8k.{name}", BVT_COMPILE_VERSION, key
                 ),
             )
 
@@ -435,7 +433,7 @@ def _compile_bvt33_bundle(
         )
         dec_w1_n8 = _c(
             "dec_w1_n8",
-            Bvt33DecW1N8FusedSiluKernel(
+            BvtDecW1N8FusedSiluKernel(
                 experts=experts,
                 topk=topk,
                 hidden=hidden,
@@ -468,7 +466,7 @@ def _compile_bvt33_bundle(
         )
         dec_w1_n16 = _c(
             "dec_w1_n16",
-            Bvt33DecW1N16FusedSiluKernel(
+            BvtDecW1N16FusedSiluKernel(
                 experts=experts,
                 topk=topk,
                 hidden=hidden,
@@ -506,7 +504,7 @@ def _compile_bvt33_bundle(
         if str(tile_layout) in ("hyb_4x32", "hyb_n32k64"):
             dec_w1_n16_splitk = _c(
                 "dec_w1_n16_splitk",
-                Bvt33DecW1N16SplitKKernel(
+                BvtDecW1N16SplitKKernel(
                     experts=experts,
                     topk=topk,
                     hidden=hidden,
@@ -539,7 +537,7 @@ def _compile_bvt33_bundle(
             )
             dec_w1_splitk_reduce = _c(
                 "dec_w1_splitk_reduce",
-                Bvt33DecW1SplitKReduceKernel(
+                BvtDecW1SplitKReduceKernel(
                     experts=experts,
                     inter=intermediate,
                     gated=gated,
@@ -553,7 +551,7 @@ def _compile_bvt33_bundle(
             )
         dec_w2_64 = _c(
             "dec_w2_64",
-            Bvt33DecW2FusedH128Kernel(
+            BvtDecW2FusedH128Kernel(
                 experts=experts,
                 hidden=hidden,
                 inter=intermediate,
@@ -584,7 +582,7 @@ def _compile_bvt33_bundle(
         )
         dec_w2_32 = _c(
             "dec_w2_32",
-            Bvt33DecW2FusedH128Kernel(
+            BvtDecW2FusedH128Kernel(
                 experts=experts,
                 hidden=hidden,
                 inter=intermediate,
@@ -615,7 +613,7 @@ def _compile_bvt33_bundle(
         )
         m16_w1_8w = _c(
             "m16_w1_8w",
-            Bvt33M16W1Fused8WarpKernel(
+            BvtM16W1Fused8WarpKernel(
                 hidden=hidden,
                 inter=intermediate,
                 apply_h128=apply_h128_mid,
@@ -658,7 +656,7 @@ def _compile_bvt33_bundle(
         )
         m16_w1_4w = _c(
             "m16_w1_4w",
-            Bvt33M16W1Fused4WarpKernel(
+            BvtM16W1Fused4WarpKernel(
                 hidden=hidden,
                 inter=intermediate,
                 apply_h128=apply_h128_mid,
@@ -703,7 +701,7 @@ def _compile_bvt33_bundle(
         )
         m16_w2 = _c(
             "m16_w2",
-            Bvt33M16W2Kernel(
+            BvtM16W2Kernel(
                 hidden=hidden,
                 inter=intermediate,
                 out_is_fp16=True,
@@ -805,7 +803,7 @@ def _compile_bvt33_bundle(
             )
             ws_fc1 = _c(
                 "ws_fc1",
-                Bvt33WsFc1M128SiluKernel(
+                BvtWsFc1M128SiluKernel(
                     hidden=hidden,
                     inter=intermediate,
                     apply_h128=apply_h128_mid,
@@ -847,7 +845,7 @@ def _compile_bvt33_bundle(
             use_direct_bf16_atomic = not bool(route_out_fp16)
             ws_fc2 = _c(
                 "ws_fc2",
-                Bvt33WsFc2M128Kernel(
+                BvtWsFc2M128Kernel(
                     hidden=hidden,
                     inter=intermediate,
                     topk=topk,
@@ -878,21 +876,21 @@ def _compile_bvt33_bundle(
             )
             zero_f32 = _c(
                 "zero_f32",
-                Bvt33ZeroF32Kernel(hidden=hidden, use_pdl=use_pdl),
+                BvtZeroF32Kernel(hidden=hidden, use_pdl=use_pdl),
                 1,
                 2,
                 (hidden, use_pdl),
             )
             zero_bf16 = _c(
                 "zero_bf16",
-                Bvt33ZeroBf16Kernel(hidden=hidden, use_pdl=use_pdl),
+                BvtZeroBf16Kernel(hidden=hidden, use_pdl=use_pdl),
                 1,
                 2,
                 (hidden, use_pdl),
             )
             cast_f32 = _c(
                 "cast_f32",
-                Bvt33CastF32ToBf16Kernel(
+                BvtCastF32ToBf16Kernel(
                     hidden=hidden,
                     accumulate_output=False,
                     use_pdl=use_pdl,
@@ -903,7 +901,7 @@ def _compile_bvt33_bundle(
             )
             cast_f32_accum = _c(
                 "cast_f32_accum",
-                Bvt33CastF32ToBf16Kernel(
+                BvtCastF32ToBf16Kernel(
                     hidden=hidden,
                     accumulate_output=True,
                     use_pdl=use_pdl,
@@ -924,7 +922,7 @@ def _compile_bvt33_bundle(
                 ]
             )
 
-    bundle = Bvt33CompiledPrograms(
+    bundle = BvtCompiledPrograms(
         prep_a=prep_a,
         route_grp_16=route_grp_16,
         route_grp_16_zero=route_grp_16_zero,
@@ -952,7 +950,7 @@ def _compile_bvt33_bundle(
     return attach_programs(bundle, *progs)
 
 
-def _bvt33_bundle_key(spec: Bvt33ProgramSpec, ordinal: int) -> tuple:
+def _bvt_bundle_key(spec: BvtProgramSpec, ordinal: int) -> tuple:
     w1_xor = str(
         spec.sign_xor_mode if spec.w1_sign_xor_mode is None else spec.w1_sign_xor_mode
     )
@@ -1015,19 +1013,19 @@ def _needs_full_route_out(route_out_fp16: bool, arm: str) -> bool:
     return bool(route_out_fp16) or (arm in ("m16_8w", "m16_4w"))
 
 
-def compile_bvt33_programs(
-    spec: Bvt33ProgramSpec,
+def compile_bvt_programs(
+    spec: BvtProgramSpec,
     tokens: int,
     ordinal: int = 0,
     *,
     force_prefill: bool = False,
-) -> Bvt33CompiledPrograms:
+) -> BvtCompiledPrograms:
     need_prefill = (
         bool(force_prefill)
         or (spec.arm in ("ws_fp16", "ws_f32"))
         or (spec.arm == "auto" and int(tokens) > int(spec.regime1_max_m))
     )
-    return _compile_bvt33_bundle(
+    return _compile_bvt_bundle(
         spec.experts,
         spec.hidden,
         spec.intermediate,
@@ -1060,7 +1058,7 @@ def compile_bvt33_programs(
     )
 
 
-def _bvt33_scratch_layout(
+def _bvt_scratch_layout(
     E: int,
     H: int,
     I: int,
@@ -1118,8 +1116,8 @@ def _bvt33_scratch_layout(
     return offsets, max(cur, BVT32_ARENA_ALIGNMENT)
 
 
-def bvt33_capacity_scratch_nbytes(spec: Bvt33ProgramSpec, tokens: int) -> int:
-    chunk_cap = bvt33_chunk_tokens(
+def bvt_capacity_scratch_nbytes(spec: BvtProgramSpec, tokens: int) -> int:
+    chunk_cap = bvt_chunk_tokens(
         regime1_max_m=spec.regime1_max_m,
         route_out_fp16=spec.route_out_fp16,
         deterministic_prefill=spec.deterministic_prefill,
@@ -1130,7 +1128,7 @@ def bvt33_capacity_scratch_nbytes(spec: Bvt33ProgramSpec, tokens: int) -> int:
         gated=spec.gated,
     )
     eff = min(max(1, int(tokens)), chunk_cap)
-    return _bvt33_scratch_layout(
+    return _bvt_scratch_layout(
         spec.experts,
         spec.hidden,
         spec.intermediate,
@@ -1142,12 +1140,12 @@ def bvt33_capacity_scratch_nbytes(spec: Bvt33ProgramSpec, tokens: int) -> int:
     )[1]
 
 
-class Bvt33Pair8kNativeTPMoE:
+class BvtNativeTPMoE:
     """100% Pure-CuTeDSL SM120 BVT v3.3 PAIR8K Routed MoE Runtime."""
 
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
-    is_bvt33_pair8k: bool = True
+    is_bvt_pair8k: bool = True
     full_coupled: bool = True
     # Regimes 0 and 1 (M <= regime1_max_m, including all persistent_decode calls) are bitwise
     # deterministic; Regime 2 (M > regime1_max_m) uses FP32 atomic scatter unless
@@ -1155,7 +1153,7 @@ class Bvt33Pair8kNativeTPMoE:
     deterministic_output: bool = True
     activation = "silu"
     swiglu_clamp_after_silu = False
-    codebook = "bvt33-pair8k-e4m3"
+    codebook = "bvt-pair8k-e4m3"
     alphabet = "e4m3"
     scale_format = "sfb127-fp16-row"
 
@@ -1211,7 +1209,7 @@ class Bvt33Pair8kNativeTPMoE:
         arg_act = str(activation).strip().lower() if activation is not None else None
         if meta_act is not None and arg_act is not None and meta_act != arg_act:
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE activation conflict: metadata={meta_act!r} != arg={arg_act!r}"
+                f"BvtNativeTPMoE activation conflict: metadata={meta_act!r} != arg={arg_act!r}"
             )
         self.activation = arg_act or meta_act or "silu"
         if gated is not None:
@@ -1229,36 +1227,36 @@ class Bvt33Pair8kNativeTPMoE:
             self.gated = int(w1s.shape[-1]) != int(intermediate)
         if self.activation not in SUPPORTED_ACTIVATIONS:
             extra = (
-                " (ungated 'relu2' is not supported on Bvt33's 2*I gated W1 path; use 'gated_relu2')"
+                " (ungated 'relu2' is not supported on Bvt's 2*I gated W1 path; use 'gated_relu2')"
                 if self.activation == "relu2"
                 else ""
             )
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE supports activation in {sorted(SUPPORTED_ACTIVATIONS)}; "
+                f"BvtNativeTPMoE supports activation in {sorted(SUPPORTED_ACTIVATIONS)}; "
                 f"got {self.activation!r}{extra}"
             )
         self.swiglu_limit = float(swiglu_limit)
         if not math.isfinite(self.swiglu_limit) or self.swiglu_limit < 0.0:
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires finite swiglu_limit >= 0.0; got {self.swiglu_limit}"
+                f"BvtNativeTPMoE requires finite swiglu_limit >= 0.0; got {self.swiglu_limit}"
             )
         self.clamp_scale = self.swiglu_limit
         if not (1 <= self.experts <= 512):
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires 1 <= experts <= 512, got {self.experts}"
+                f"BvtNativeTPMoE requires 1 <= experts <= 512, got {self.experts}"
             )
         if not (512 <= self.hidden <= 8192 and self.hidden % 128 == 0):
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires 512 <= hidden <= 8192 and hidden % 128 == 0, got {self.hidden}"
+                f"BvtNativeTPMoE requires 512 <= hidden <= 8192 and hidden % 128 == 0, got {self.hidden}"
             )
         if not (128 <= self.intermediate <= 4096 and self.intermediate % 64 == 0):
             raise ValueError(
-                "Bvt33Pair8kNativeTPMoE requires 128 <= intermediate <= 4096 and "
+                "BvtNativeTPMoE requires 128 <= intermediate <= 4096 and "
                 f"intermediate % 64 == 0, got {self.intermediate}"
             )
         if not (1 <= self.topk <= self.experts):
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires 1 <= topk <= experts ({self.experts}), got {self.topk}"
+                f"BvtNativeTPMoE requires 1 <= topk <= experts ({self.experts}), got {self.topk}"
             )
         codec_contract = str(
             metadata.get("codec_contract", CODEC_CONTRACT_PAIR_E4M3_V1)
@@ -1270,7 +1268,7 @@ class Bvt33Pair8kNativeTPMoE:
         self.codec_contract = codec_contract
         if int(regime1_max_m) < 128:
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires regime1_max_m >= 128, got {regime1_max_m}"
+                f"BvtNativeTPMoE requires regime1_max_m >= 128, got {regime1_max_m}"
             )
         self.use_pdl = bool(use_pdl)
         self._init_use_noalloc = use_noalloc
@@ -1280,7 +1278,7 @@ class Bvt33Pair8kNativeTPMoE:
         self.regime0_max_r = int(regime0_max_r)
         if not (0 <= self.regime0_max_r <= 128):
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires 0 <= regime0_max_r <= 128, got {self.regime0_max_r}"
+                f"BvtNativeTPMoE requires 0 <= regime0_max_r <= 128, got {self.regime0_max_r}"
             )
         self.regime1_max_m = int(regime1_max_m)
         self._init_m16_w1_4w_min_m = m16_w1_4w_min_m
@@ -1307,8 +1305,8 @@ class Bvt33Pair8kNativeTPMoE:
         self.w2_output_h512_fused = bool(int(metadata.get("w2_output_h512_fused", "0")))
         if self.w2_output_h512_fused:
             raise ValueError(
-                "Bvt33Pair8kNativeTPMoE does not support w2_output_h512_fused=True; "
-                "output H512 fusion is not implemented in bvt33 W2 kernels"
+                "BvtNativeTPMoE does not support w2_output_h512_fused=True; "
+                "output H512 fusion is not implemented in bvt W2 kernels"
             )
         self.sidecar_manifest_sha256: str = ""
 
@@ -1430,7 +1428,7 @@ class Bvt33Pair8kNativeTPMoE:
         )
         if self.m16_w1_4w_min_m < 0:
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires m16_w1_4w_min_m >= 0, got {self.m16_w1_4w_min_m}"
+                f"BvtNativeTPMoE requires m16_w1_4w_min_m >= 0, got {self.m16_w1_4w_min_m}"
             )
         if self.tile_layout != "hyb_n32k64" and (self.intermediate % 128) != 0:
             raise ValueError(
@@ -1633,7 +1631,7 @@ class Bvt33Pair8kNativeTPMoE:
         )
         if max_smem_bytes > _SM120_MAX_SMEM_BYTES:
             raise ValueError(
-                f"Bvt33 SMEM requirement {max_smem_bytes} B exceeds SM120 ceiling "
+                f"Bvt SMEM requirement {max_smem_bytes} B exceeds SM120 ceiling "
                 f"{_SM120_MAX_SMEM_BYTES} B (hidden={self.hidden}, inter={self.intermediate}, "
                 f"lut_entries={self.lut_entries}, w2_lut_entries={self.w2_lut_entries})"
             )
@@ -1641,7 +1639,7 @@ class Bvt33Pair8kNativeTPMoE:
         self.gate_up_suh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.down_svh = torch.ones((self.hidden,), dtype=torch.float16, device=dev)
         self.rate_set = tuple(PAIR8K_RATE_ID_NAMES[r] for r in active_rates)
-        self._compiled_by_spec: dict[tuple, Bvt33CompiledPrograms] = {}
+        self._compiled_by_spec: dict[tuple, BvtCompiledPrograms] = {}
         self._static_ptrs_key: tuple[int, ...] | None = None
         self._static_ptrs: tuple | None = None
         self._scratch_ptr_cache: dict[
@@ -1650,8 +1648,8 @@ class Bvt33Pair8kNativeTPMoE:
         self._default_launch_cache: tuple | None = None
 
     @property
-    def program_spec(self) -> Bvt33ProgramSpec:
-        return Bvt33ProgramSpec(
+    def program_spec(self) -> BvtProgramSpec:
+        return BvtProgramSpec(
             experts=self.experts,
             hidden=self.hidden,
             intermediate=self.intermediate,
@@ -1717,13 +1715,13 @@ class Bvt33Pair8kNativeTPMoE:
         return (
             scratch_buffer_spec(
                 "trellismx_p8",
-                nbytes=bvt33_capacity_scratch_nbytes(eff_spec, int(tokens)),
+                nbytes=bvt_capacity_scratch_nbytes(eff_spec, int(tokens)),
                 device=device,
                 alignment=BVT32_ARENA_ALIGNMENT,
             ),
         )
 
-    def _default_spec_and_key(self) -> tuple[Bvt33ProgramSpec, tuple]:
+    def _default_spec_and_key(self) -> tuple[BvtProgramSpec, tuple]:
         sig = (
             self.use_noalloc,
             self.m16_w2_ctas_per_sm,
@@ -1739,17 +1737,17 @@ class Bvt33Pair8kNativeTPMoE:
             return cached[1], cached[2]
         spec = self.program_spec
         ordinal = int(self.device.index) if self.device.index is not None else 0
-        key = _bvt33_bundle_key(spec, ordinal)
+        key = _bvt_bundle_key(spec, ordinal)
         self._default_launch_cache = (sig, spec, key)
         return spec, key
 
-    def launch_spec(self, config=None) -> Bvt33ProgramSpec:
+    def launch_spec(self, config=None) -> BvtProgramSpec:
         if config is None:
             return self._default_spec_and_key()[0]
-        return bvt33_launch_spec(self._default_spec_and_key()[0], config)
+        return bvt_launch_spec(self._default_spec_and_key()[0], config)
 
     def install_compiled_programs(
-        self, programs: Bvt33CompiledPrograms, tokens: int = 0, config=None
+        self, programs: BvtCompiledPrograms, tokens: int = 0, config=None
     ) -> None:
         del tokens
         if config is None:
@@ -1757,7 +1755,7 @@ class Bvt33Pair8kNativeTPMoE:
         else:
             eff_spec = self.launch_spec(config)
             ordinal = int(self.device.index) if self.device.index is not None else 0
-            key = _bvt33_bundle_key(eff_spec, ordinal)
+            key = _bvt_bundle_key(eff_spec, ordinal)
         prev = self._compiled_by_spec.get(key)
         if prev is None or programs.ws_fc1 is not None or prev.ws_fc1 is None:
             self._compiled_by_spec[key] = programs
@@ -1766,10 +1764,10 @@ class Bvt33Pair8kNativeTPMoE:
         self,
         tokens: int,
         *,
-        spec: Bvt33ProgramSpec | None = None,
+        spec: BvtProgramSpec | None = None,
         force_prefill: bool = False,
         bundle_key: tuple | None = None,
-    ) -> Bvt33CompiledPrograms:
+    ) -> BvtCompiledPrograms:
         if spec is None:
             eff_spec, key = self._default_spec_and_key()
         else:
@@ -1778,7 +1776,7 @@ class Bvt33Pair8kNativeTPMoE:
                 key = bundle_key
             else:
                 ordinal = int(self.device.index) if self.device.index is not None else 0
-                key = _bvt33_bundle_key(eff_spec, ordinal)
+                key = _bvt_bundle_key(eff_spec, ordinal)
         need_prefill = (
             bool(force_prefill)
             or (eff_spec.arm in ("ws_fp16", "ws_f32"))
@@ -1787,7 +1785,7 @@ class Bvt33Pair8kNativeTPMoE:
         progs = self._compiled_by_spec.get(key)
         if progs is None or (need_prefill and progs.ws_fc1 is None):
             ordinal = int(self.device.index) if self.device.index is not None else 0
-            progs = compile_bvt33_programs(
+            progs = compile_bvt_programs(
                 eff_spec,
                 int(tokens),
                 ordinal,
@@ -1822,7 +1820,7 @@ class Bvt33Pair8kNativeTPMoE:
         hit = self._scratch_ptr_cache.get(ck)
         if hit is not None:
             return hit
-        offs, req = _bvt33_scratch_layout(
+        offs, req = _bvt_scratch_layout(
             self.experts,
             self.hidden,
             self.intermediate,
@@ -1846,9 +1844,9 @@ class Bvt33Pair8kNativeTPMoE:
         M = max(1, int(tokens))
         if M > self.regime1_max_m:
             raise ValueError(
-                f"Bvt33 scratch_views route_output requires M <= regime1_max_m ({self.regime1_max_m}), got M={M}"
+                f"Bvt scratch_views route_output requires M <= regime1_max_m ({self.regime1_max_m}), got M={M}"
             )
-        offs, req = _bvt33_scratch_layout(
+        offs, req = _bvt_scratch_layout(
             self.experts,
             self.hidden,
             self.intermediate,
@@ -1858,7 +1856,7 @@ class Bvt33Pair8kNativeTPMoE:
         )
         if scratch.numel() * scratch.element_size() < req:
             raise ValueError(
-                f"Bvt33 scratch too small: {scratch.numel() * scratch.element_size()} < {req}"
+                f"Bvt scratch too small: {scratch.numel() * scratch.element_size()} < {req}"
             )
         raw = scratch.view(torch.uint8)
         pa_off, pa_nb = offs["packed_a"]
@@ -1908,7 +1906,7 @@ class Bvt33Pair8kNativeTPMoE:
         R = M * self.topk
         if self.deterministic_prefill and arm == "ws_f32" and force_regime < 0:
             raise ValueError(
-                "Bvt33 arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
+                "Bvt arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
                 "disallowed when deterministic_prefill=True"
             )
         regime = int(force_regime)
@@ -1926,20 +1924,20 @@ class Bvt33Pair8kNativeTPMoE:
             else:
                 regime = 2
         if regime not in (0, 1, 2):
-            raise ValueError(f"Invalid Bvt33 regime={regime}; expected 0, 1, or 2")
+            raise ValueError(f"Invalid Bvt regime={regime}; expected 0, 1, or 2")
         if regime == 0 and R > 128:
             raise ValueError(
-                f"Bvt33 Regime 0 scratch (d_act_raw) supports R <= 128; got R={R} (M={M}, topk={self.topk})"
+                f"Bvt Regime 0 scratch (d_act_raw) supports R <= 128; got R={R} (M={M}, topk={self.topk})"
             )
         if regime == 2 and per_route_out:
-            raise ValueError("Bvt33 Regime 2 does not support per_route_out=True")
+            raise ValueError("Bvt Regime 2 does not support per_route_out=True")
         needs_full_ro = _needs_full_route_out(route_out_fp16, arm)
         uses_internal_route_buf = (
             (regime < 2) or (regime == 2 and route_out_fp16)
         ) and not (per_route_out and output is not None)
         if uses_internal_route_buf and (not needs_full_ro) and M > self.regime1_max_m:
             raise ValueError(
-                f"Bvt33 Regime {regime} internal route_output scratch requires "
+                f"Bvt Regime {regime} internal route_output scratch requires "
                 f"M <= regime1_max_m ({self.regime1_max_m}), got M={M}"
             )
         progs = self._require_programs(
@@ -1950,7 +1948,7 @@ class Bvt33Pair8kNativeTPMoE:
         offs, req, sptrs = self._get_scratch_ptrs(scratch_base, M, route_out_fp16, arm)
         if scratch_nbytes < req:
             raise ValueError(
-                f"Bvt33 scratch too small for M={M}: {scratch_nbytes} < {req}"
+                f"Bvt scratch too small for M={M}: {scratch_nbytes} < {req}"
             )
 
         with torch.cuda.device(self.device):
@@ -2234,7 +2232,7 @@ class Bvt33Pair8kNativeTPMoE:
                 assert topk_weights is not None
                 if accumulate_output and output is None:
                     raise ValueError(
-                        "Bvt33Pair8kNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor"
+                        "BvtNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor"
                     )
                 wts_c = (
                     topk_weights
@@ -2420,7 +2418,7 @@ class Bvt33Pair8kNativeTPMoE:
             assert topk_weights is not None
             if accumulate_output and output is None:
                 raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor"
+                    "BvtNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor"
                 )
             wts_c = (
                 topk_weights
@@ -2471,12 +2469,12 @@ class Bvt33Pair8kNativeTPMoE:
             xp = x.data_ptr()
             if xp != 0 and (not x.is_contiguous() or (xp & 15) != 0):
                 raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE input x must be contiguous and 16-byte aligned"
+                    "BvtNativeTPMoE input x must be contiguous and 16-byte aligned"
                 )
             op = out.data_ptr()
             if op != 0 and (not out.is_contiguous() or (op & 15) != 0):
                 raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE output must be contiguous and 16-byte aligned"
+                    "BvtNativeTPMoE output must be contiguous and 16-byte aligned"
                 )
             s_lo = scratch.data_ptr()
             if s_lo != 0:
@@ -2491,18 +2489,18 @@ class Bvt33Pair8kNativeTPMoE:
                         t_hi = t_lo + tensor.numel() * tensor.element_size()
                         if t_lo < s_hi and s_lo < t_hi:
                             raise ValueError(
-                                f"Bvt33Pair8kNativeTPMoE {label} tensor must not alias scratch arena"
+                                f"BvtNativeTPMoE {label} tensor must not alias scratch arena"
                             )
             return
         if cls._has_real_storage(x):
             if not x.is_contiguous() or x.data_ptr() % 16 != 0:
                 raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE input x must be contiguous and 16-byte aligned"
+                    "BvtNativeTPMoE input x must be contiguous and 16-byte aligned"
                 )
         if cls._has_real_storage(out):
             if not out.is_contiguous() or out.data_ptr() % 16 != 0:
                 raise ValueError(
-                    "Bvt33Pair8kNativeTPMoE output must be contiguous and 16-byte aligned"
+                    "BvtNativeTPMoE output must be contiguous and 16-byte aligned"
                 )
         if cls._has_real_storage(scratch):
             s_lo = scratch.data_ptr()
@@ -2518,7 +2516,7 @@ class Bvt33Pair8kNativeTPMoE:
                     t_hi = t_lo + tensor.numel() * tensor.element_size()
                     if t_lo < s_hi and s_lo < t_hi:
                         raise ValueError(
-                            f"Bvt33Pair8kNativeTPMoE {label} tensor must not alias scratch arena"
+                            f"BvtNativeTPMoE {label} tensor must not alias scratch arena"
                         )
 
     def run_routed_fc1_fc2(
@@ -2568,7 +2566,7 @@ class Bvt33Pair8kNativeTPMoE:
         acc = bool(skip_zero_scatter)
         if acc and output is None:
             raise ValueError(
-                "Bvt33Pair8kNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor"
+                "BvtNativeTPMoE skip_zero_scatter=True requires a caller-owned output tensor"
             )
         out = (
             output
@@ -2581,10 +2579,10 @@ class Bvt33Pair8kNativeTPMoE:
         eff_spec = self.launch_spec(config)
         if self.deterministic_prefill and eff_spec.arm == "ws_f32" and force_regime < 0:
             raise ValueError(
-                "Bvt33 arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
+                "Bvt arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
                 "disallowed when deterministic_prefill=True"
             )
-        chunk_tokens = bvt33_chunk_tokens(
+        chunk_tokens = bvt_chunk_tokens(
             regime1_max_m=self.regime1_max_m,
             route_out_fp16=eff_spec.route_out_fp16,
             deterministic_prefill=(
@@ -2636,10 +2634,3 @@ class Bvt33Pair8kNativeTPMoE:
                 force_dec_split_k=force_dec_split_k,
             )
         return out
-
-
-BvtProgramSpec = Bvt33ProgramSpec
-BvtCompiledPrograms = Bvt33CompiledPrograms
-BvtNativeTPMoE = Bvt33Pair8kNativeTPMoE
-bvt_capacity_scratch_nbytes = bvt33_capacity_scratch_nbytes
-compile_bvt_programs = compile_bvt33_programs

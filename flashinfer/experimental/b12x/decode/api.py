@@ -8,15 +8,10 @@ from ._bvt_layer import (
     BvtDecodeFfnKernel,
     BvtDecodeLayerKernel,
     BvtDecodeScratchLayout,
-    Bvt33DecodeFfnKernel,
-    Bvt33DecodeLayerKernel,
-    Bvt33DecodeScratchLayout,
-    _compile_bvt33_decode_cubin,
+    _compile_bvt_decode_cubin,
     bvt_decode_split_k_params,
     compile_bvt_decode_layer,
-    compile_bvt33_decode_layer,
     compute_bvt_decode_scratch_layout,
-    compute_bvt33_decode_scratch_layout,
 )
 from ._mhc_norm import (
     EPILOGUE_COLLAPSE_FINAL_NORM,
@@ -90,11 +85,9 @@ from ._ops import (
     _cached_tile_ar_geometry,
     configure_l2_persistence,
     init_bvt_decode_scratch,
-    init_bvt33_decode_scratch,
     init_trellismx_decode_scratch,
     init_w4a8_decode_scratch,
     run_bvt_decode_layer,
-    run_bvt33_decode_layer,
     run_trellismx_decode_layer,
     run_w4a8_decode_layer,
 )
@@ -150,7 +143,6 @@ from ._w4a8_layer import (
 SUPPORTS_PERSISTENT_W4A8_DECODE = True
 SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE = True
 SUPPORTS_PERSISTENT_BVT_DECODE = True
-SUPPORTS_PERSISTENT_BVT33_DECODE = True
 SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE = True
 SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE = True
 SUPPORTS_TP3_RANK2_ZERO_PAD_SKIP = True
@@ -219,8 +211,8 @@ def clear_caches() -> None:
     compile_tile_allreduce.cache_clear()
     _compile_w4a8_decode_cubin.cache_clear()
     compile_w4a8_decode_layer.cache_clear()
-    _compile_bvt33_decode_cubin.cache_clear()
-    compile_bvt33_decode_layer.cache_clear()
+    _compile_bvt_decode_cubin.cache_clear()
+    compile_bvt_decode_layer.cache_clear()
     _compile_trellismx_decode_pre_ffn_cubin.cache_clear()
     compile_trellismx_decode_pre_ffn.cache_clear()
     _compile_trellismx_decode_post_ffn_cubin.cache_clear()
@@ -243,9 +235,6 @@ __all__ = [
     "BvtDecodeFfnKernel",
     "BvtDecodeLayerKernel",
     "BvtDecodeScratchLayout",
-    "Bvt33DecodeFfnKernel",
-    "Bvt33DecodeLayerKernel",
-    "Bvt33DecodeScratchLayout",
     "DecodeLayerConfig",
     "DecodeLayerQuery",
     "EPILOGUE_COLLAPSE_FINAL_NORM",
@@ -282,7 +271,6 @@ __all__ = [
     "Mistral5SparseRoutedScratchLayout",
     "PreparedDecodeState",
     "SUPPORTS_PERSISTENT_BVT_DECODE",
-    "SUPPORTS_PERSISTENT_BVT33_DECODE",
     "SUPPORTS_PERSISTENT_MISTRAL5_GDP_DECODE",
     "SUPPORTS_PERSISTENT_MISTRAL5_MOE_DECODE",
     "SUPPORTS_PERSISTENT_TRELLISMX_P8_DECODE",
@@ -307,7 +295,6 @@ __all__ = [
     "clear_caches",
     "commit_decode_channel_eager_slots",
     "compile_bvt_decode_layer",
-    "compile_bvt33_decode_layer",
     "compile_mistral5_finish_combine_decode",
     "compile_mistral5_gdp_wo_ar_decode",
     "compile_mistral5_moe_decode",
@@ -319,7 +306,6 @@ __all__ = [
     "compile_trellismx_decode_pre_ffn",
     "compile_w4a8_decode_layer",
     "compute_bvt_decode_scratch_layout",
-    "compute_bvt33_decode_scratch_layout",
     "compute_mistral5_finish_scratch_layout",
     "compute_mistral5_gdp_wo_ar_scratch_layout",
     "compute_mistral5_moe_scratch_layout",
@@ -332,7 +318,6 @@ __all__ = [
     "decode_channel_sentinel_params",
     "encode_slot_mode",
     "init_bvt_decode_scratch",
-    "init_bvt33_decode_scratch",
     "init_mistral5_finish_scratch",
     "init_mistral5_gdp_wo_ar_scratch",
     "init_mistral5_moe_decode_scratch",
@@ -348,7 +333,6 @@ __all__ = [
     "query_persistent_blocks_per_sm",
     "resolve_tile_ar_transport",
     "run_bvt_decode_layer",
-    "run_bvt33_decode_layer",
     "run_trellismx_decode_layer",
     "run_w4a8_decode_layer",
     "tile_ar_bank_geometry",

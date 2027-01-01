@@ -1419,7 +1419,7 @@ def rmsnorm_mxfp8_tile_warp(
 
 
 @cute.jit
-def bvt33_h128_k32perm_mxfp8_warp8(
+def bvt_h128_k32perm_mxfp8_warp8(
     vals_f: cute.Tensor,
     bvt_fp8_u32_t: cute.Tensor,
     bvt_sf_u8_t: cute.Tensor,
@@ -1508,7 +1508,7 @@ def bvt33_h128_k32perm_mxfp8_warp8(
     p6 = v6 if is_odd else r2
     p7 = v7 if is_odd else r3
 
-    # 4-lane max_abs -> exact b3_pow2_ceil_ue8m0 + b3_f32x4_to_e4m3x4 (bit-exact with BVT33!)
+    # 4-lane max_abs -> exact b3_pow2_ceil_ue8m0 + b3_f32x4_to_e4m3x4 (bit-exact with BVT!)
     m01 = fmax_f32(fabs_f32(p0), fabs_f32(p1))
     m23 = fmax_f32(fabs_f32(p2), fabs_f32(p3))
     m45 = fmax_f32(fabs_f32(p4), fabs_f32(p5))
@@ -1528,7 +1528,7 @@ def bvt33_h128_k32perm_mxfp8_warp8(
 
 
 @cute.jit
-def rmsnorm_bvt33_mxfp8_tile_warp(
+def rmsnorm_bvt_mxfp8_tile_warp(
     y_pre_norm_ptr: cute.Pointer,
     tile_sq_ptr: cute.Pointer,
     norm_weight_ptr: cute.Pointer,
@@ -1553,7 +1553,7 @@ def rmsnorm_bvt33_mxfp8_tile_warp(
     reg_y2: Uint32 = Uint32(0),
     reg_y3: Uint32 = Uint32(0),
 ) -> None:
-    """Pre-FFN RMSNorm + optional un-rotated MXFP8 (Shared Expert) + in-register BVT33 H128/K32_PERM MXFP8."""
+    """Pre-FFN RMSNorm + optional un-rotated MXFP8 (Shared Expert) + in-register BVT H128/K32_PERM MXFP8."""
     t_sq = Float32(0.0)
     tile_sq_row_base = Int64(tile_sq_ptr.toint()) + Int64(row) * Int64(
         num_tiles
@@ -1643,7 +1643,7 @@ def rmsnorm_bvt33_mxfp8_tile_warp(
                 scale_byte.to(Uint8)
             )
 
-    bvt33_h128_k32perm_mxfp8_warp8(
+    bvt_h128_k32perm_mxfp8_warp8(
         vals_f,
         bvt_fp8_u32_t,
         bvt_sf_u8_t,
@@ -1773,7 +1773,7 @@ __all__ = [
     "mhc_post_contract_norm_reference",
     "mhc_post_update_contract_tile_warp",
     "mhc_sinkhorn_finalize_warp",
-    "bvt33_h128_k32perm_mxfp8_warp8",
-    "rmsnorm_bvt33_mxfp8_tile_warp",
+    "bvt_h128_k32perm_mxfp8_warp8",
+    "rmsnorm_bvt_mxfp8_tile_warp",
     "rmsnorm_mxfp8_tile_warp",
 ]

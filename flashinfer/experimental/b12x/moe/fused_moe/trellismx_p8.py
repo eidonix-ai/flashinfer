@@ -128,13 +128,9 @@ from .weights import PreparedExperts
 from b12x.moe._shared.p8.bvt.tuning import (
     BVT_BACKEND,
     BVT_TUNING,
-    BVT33_BACKEND,
-    BVT33_TUNING,
     BvtLaunchConfig,
     BvtQuery,
-    Bvt33LaunchConfig,
-    Bvt33Query,
-    bvt33_launch_spec,
+    bvt_launch_spec,
 )
 
 __all__ = [
@@ -142,10 +138,6 @@ __all__ = [
     "BVT_TUNING",
     "BvtLaunchConfig",
     "BvtQuery",
-    "BVT33_BACKEND",
-    "BVT33_TUNING",
-    "Bvt33LaunchConfig",
-    "Bvt33Query",
     "P8_BACKEND",
     "P8_OPTION_ATTRIBUTES",
     "P8_TUNING",
@@ -646,8 +638,8 @@ class _P8Entry:
         rows launches under ``config``."""
 
         factory, metadata = self.programs
-        if getattr(metadata, "is_bvt33_pair8k", False):
-            spec_arg = bvt33_launch_spec(metadata, config)
+        if getattr(metadata, "is_bvt_pair8k", False):
+            spec_arg = bvt_launch_spec(metadata, config)
         elif getattr(metadata, "is_v9_e2m1", False):
             spec_arg = metadata
         else:
@@ -2049,7 +2041,7 @@ def prepare_trellismx_bvt32_experts(
     from ._impl import PreparedWeightLayout, _TRELLISMX_PRE_QUANTIZED_A
     from .trellismx import TrellisMxBoundaryOps, TrellisMxMetadata, plan_trellismx
 
-    if bool(getattr(runtime, "is_bvt33_pair8k", False)):
+    if bool(getattr(runtime, "is_bvt_pair8k", False)):
         from b12x.moe._shared.p8.bvt.runtime import (
             BVT_PROGRAM_FACTORY as _bvt_program_factory,
         )
@@ -2963,12 +2955,10 @@ def _scratch_specs(
 ) -> tuple:
     """The caller-owned arena one capacity's calls need, from the runtime's layout."""
 
-    if getattr(spec, "is_bvt33_pair8k", False):
+    if getattr(spec, "is_bvt_pair8k", False):
         from b12x.moe._shared.p8.bvt.runtime import bvt_capacity_scratch_nbytes
 
-        nbytes = bvt_capacity_scratch_nbytes(
-            bvt33_launch_spec(spec, config), int(tokens)
-        )
+        nbytes = bvt_capacity_scratch_nbytes(bvt_launch_spec(spec, config), int(tokens))
     elif getattr(spec, "is_bvt32", False):
         from b12x.moe._shared.p8.bvt32.runtime import bvt32_capacity_scratch_nbytes
 
@@ -3022,7 +3012,7 @@ class _TrellisMxP8State:
 
     experts: PreparedExperts
     max_tokens: int
-    config: P8LaunchConfig | Bvt33LaunchConfig
+    config: P8LaunchConfig | BvtLaunchConfig
     scratch: _P8Scratch
     reserve_sms: int = 0
     skip_zero_scatter: bool = False
@@ -3193,8 +3183,8 @@ def plan_p8_execution(
     entry.check_runtime()
     contract = entry.contract
     spec = entry.program_spec()
-    is_bvt33 = bool(getattr(spec, "is_bvt33_pair8k", False))
-    expected_cfg_cls = Bvt33LaunchConfig if is_bvt33 else P8LaunchConfig
+    is_bvt = bool(getattr(spec, "is_bvt_pair8k", False))
+    expected_cfg_cls = BvtLaunchConfig if is_bvt else P8LaunchConfig
     if override is not None and not isinstance(override, expected_cfg_cls):
         raise ValueError(
             "MoE decode configs do not apply to a P8-served bundle; pass a "
@@ -3244,11 +3234,11 @@ def plan_p8_execution(
     direct_tokens = _direct_tokens(spec)
 
     def child(tokens: int) -> Plan:
-        if is_bvt33:
+        if is_bvt:
             tile_layout = str(getattr(spec, "tile_layout", "n16k128"))
             clamp_val = float(getattr(spec, "clamp_scale", contract.swiglu_limit))
-            query = Bvt33Query(
-                backend=BVT33_BACKEND,
+            query = BvtQuery(
+                backend=BVT_BACKEND,
                 package=entry.backend.package,
                 options=entry.options.identity,
                 num_experts=contract.num_experts,
@@ -3292,7 +3282,7 @@ def plan_p8_execution(
                     getattr(spec, "deterministic_prefill", False)
                 ),
             )
-            plan_contract = BVT33_TUNING
+            plan_contract = BVT_TUNING
         else:
             query = TrellisMxP8Query(
                 backend=entry.backend.identity,
@@ -3317,8 +3307,8 @@ def plan_p8_execution(
 
         def default_for(device):
             dev_id = getattr(device, "identity", device)
-            if is_bvt33:
-                return BVT33_TUNING.default_config(query, dev_id)
+            if is_bvt:
+                return BVT_TUNING.default_config(query, dev_id)
             return _p8_default_config(query, dev_id)
 
         def jobs(config, device):
@@ -3351,8 +3341,8 @@ def plan_p8_execution(
             attachment = entry.require_live()
             factory = attachment.programs[0]
             ordinal = device.ordinal
-            if is_bvt33:
-                spec_arg = bvt33_launch_spec(spec, config)
+            if is_bvt:
+                spec_arg = bvt_launch_spec(spec, config)
             elif getattr(spec, "is_v9_e2m1", False):
                 spec_arg = spec
             else:
@@ -3382,9 +3372,7 @@ def plan_p8_execution(
                     min(int(tokens), int(direct_tokens)) * int(contract.top_k)
                 )
             )
-            if (
-                override is None and not is_bvt33 and getattr(spec, "is_v9_e2m1", False)
-            )
+            if (override is None and not is_bvt and getattr(spec, "is_v9_e2m1", False))
             else override
         )
         return Plan(
@@ -3414,7 +3402,7 @@ def plan_p8_execution(
             {
                 "token_counts": counts,
                 "top_k": capacity.top_k,
-                "backend": BVT33_BACKEND if is_bvt33 else P8_BACKEND,
+                "backend": BVT_BACKEND if is_bvt else P8_BACKEND,
                 "invocation": invocation,
             }
         ),

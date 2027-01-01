@@ -99,45 +99,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "b12x.moe._shared.p8.bvt.kernels_prefill",
         "BvtCastF32ToBf16Kernel",
     ),
-    # Backward-compatible BVT33 aliases
-    "BVT33_COMPILE_VERSION": (
-        "b12x.moe._shared.p8.bvt.runtime",
-        "BVT33_COMPILE_VERSION",
-    ),
-    "BVT33_PROGRAM_FACTORY": (
-        "b12x.moe._shared.p8.bvt.runtime",
-        "BVT33_PROGRAM_FACTORY",
-    ),
-    "Bvt33CompiledPrograms": (
-        "b12x.moe._shared.p8.bvt.runtime",
-        "Bvt33CompiledPrograms",
-    ),
-    "Bvt33Pair8kNativeTPMoE": (
-        "b12x.moe._shared.p8.bvt.runtime",
-        "Bvt33Pair8kNativeTPMoE",
-    ),
-    "Bvt33ProgramSpec": (
-        "b12x.moe._shared.p8.bvt.runtime",
-        "Bvt33ProgramSpec",
-    ),
-    "bvt33_capacity_scratch_nbytes": (
-        "b12x.moe._shared.p8.bvt.runtime",
-        "bvt33_capacity_scratch_nbytes",
-    ),
-    "compile_bvt33_programs": (
-        "b12x.moe._shared.p8.bvt.runtime",
-        "compile_bvt33_programs",
-    ),
-    "BVT33_ARMS": ("b12x.moe._shared.p8.bvt.tuning", "BVT33_ARMS"),
-    "BVT33_BACKEND": ("b12x.moe._shared.p8.bvt.tuning", "BVT33_BACKEND"),
-    "BVT33_M16_W2_SCHEDULES": (
-        "b12x.moe._shared.p8.bvt.tuning",
-        "BVT33_M16_W2_SCHEDULES",
-    ),
-    "BVT33_TUNING": ("b12x.moe._shared.p8.bvt.tuning", "BVT33_TUNING"),
-    "Bvt33LaunchConfig": ("b12x.moe._shared.p8.bvt.tuning", "Bvt33LaunchConfig"),
-    "Bvt33Query": ("b12x.moe._shared.p8.bvt.tuning", "Bvt33Query"),
-    "bvt33_launch_spec": ("b12x.moe._shared.p8.bvt.tuning", "bvt33_launch_spec"),
 }
 
 

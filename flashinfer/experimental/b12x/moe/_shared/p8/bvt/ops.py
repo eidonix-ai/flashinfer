@@ -1323,7 +1323,7 @@ def b33_mma_4x_e4m3_sfb_const(
 
 
 @cute.jit
-def bvt33_load_raw_const(
+def bvt_load_raw_const(
     sbp: Int64,
     lane: Int32,
     rate: cutlass.Constexpr[int],
@@ -1390,7 +1390,7 @@ def bvt33_load_raw_const(
 
 
 @cute.jit
-def bvt33_load_raw_half_const(
+def bvt_load_raw_half_const(
     sbp: Int64,
     lane: Int32,
     half: Int32,
@@ -1584,7 +1584,7 @@ def _p8k_extract_one_row(
 
 
 @cute.jit
-def bvt33_extract_ks_pair8k_const(
+def bvt_extract_ks_pair8k_const(
     raw,
     ks: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
@@ -1636,7 +1636,7 @@ def bvt33_extract_ks_pair8k_const(
 
 
 @cute.jit
-def bvt33_extract_ks_half_pair8k_const(
+def bvt_extract_ks_half_pair8k_const(
     raw,
     ks: cutlass.Constexpr[int],
     rate: cutlass.Constexpr[int],
@@ -1744,7 +1744,7 @@ def _p8k_unpack_4pairs(
 
 
 @cute.jit
-def bvt33_unpack_qmma_pair8k(
+def bvt_unpack_qmma_pair8k(
     w_pair,
     s_pair: Uint32,
     rate: cutlass.Constexpr[int],
@@ -1780,7 +1780,7 @@ def bvt33_unpack_qmma_pair8k(
 
 
 @cute.jit
-def bvt33_dot_h2x4_pair8k(
+def bvt_dot_h2x4_pair8k(
     w_pair,
     s_pair: Uint32,
     x0: Uint32,
@@ -1924,7 +1924,7 @@ def b3_act_gated(
 
 
 @cute.jit
-def bvt33_load_codebook_smem_v4_n(
+def bvt_load_codebook_smem_v4_n(
     s_pair: Uint32,
     lut_ptr: cute.Pointer,
     lut_row: Int32,
@@ -2004,15 +2004,15 @@ __all__ = [
     "b33_ue8m0_to_f32",
     "b33_xor_sign13",
     "b33_xor_sign14",
-    "bvt33_dot_h2x4_pair8k",
-    "bvt33_extract_ks_half_pair8k_const",
-    "bvt33_extract_ks_pair8k_const",
-    "bvt33_load_codebook_smem_v4_n",
-    "bvt33_load_raw_const",
-    "bvt33_load_raw_half_const",
-    "bvt33_unpack_qmma_pair8k",
-    "bvt33_ldg_n32k64_raw",
-    "bvt33_halo_n32k64_const",
+    "bvt_dot_h2x4_pair8k",
+    "bvt_extract_ks_half_pair8k_const",
+    "bvt_extract_ks_pair8k_const",
+    "bvt_load_codebook_smem_v4_n",
+    "bvt_load_raw_const",
+    "bvt_load_raw_half_const",
+    "bvt_unpack_qmma_pair8k",
+    "bvt_ldg_n32k64_raw",
+    "bvt_halo_n32k64_const",
     "create_l2_evict_first_policy",
 ]
 
@@ -2211,7 +2211,7 @@ def _ld_v4_ring(
 
 
 @cute.jit
-def bvt33_load_slice_4x32_const(
+def bvt_load_slice_4x32_const(
     ring_ptr: Int64,
     t4: Int32,
     rate: cutlass.Constexpr[int],
@@ -2282,7 +2282,7 @@ def _extract_4x32_win(
 
 
 @cute.jit
-def bvt33_unpack_4x32_qmma_ni(
+def bvt_unpack_4x32_qmma_ni(
     sl,
     s_lut: Uint32,
     ni: cutlass.Constexpr[int],
@@ -2317,7 +2317,7 @@ def bvt33_unpack_4x32_qmma_ni(
 
 
 @cute.jit
-def bvt33_dot_4x32_h2x4_ni(
+def bvt_dot_4x32_h2x4_ni(
     sl,
     s_lut: Uint32,
     x0: Uint32,
@@ -2449,7 +2449,7 @@ def b33_shfl_idx_u32(val: Uint32, src_lane: Int32, *, loc=None, ip=None) -> Uint
 
 
 @cute.jit
-def bvt33_ldg_n32k64_raw(
+def bvt_ldg_n32k64_raw(
     sb_ptr: Int64,
     lane: Int32,
     rate: cutlass.Constexpr[int],
@@ -2549,7 +2549,7 @@ def bvt33_ldg_n32k64_raw(
 
 
 @cute.jit
-def bvt33_halo_n32k64_const(
+def bvt_halo_n32k64_const(
     raw,
     lane: Int32,
     rate: cutlass.Constexpr[int],
@@ -2602,7 +2602,7 @@ def bvt33_halo_n32k64_const(
 
 
 @cute.jit
-def bvt33_load_n32k64_const(
+def bvt_load_n32k64_const(
     sb_ptr: Int64,
     lane: Int32,
     rate: cutlass.Constexpr[int],
@@ -2622,8 +2622,8 @@ def bvt33_load_n32k64_const(
     Returns (sl_a, sl_b) where sl_a is bit-0 aligned for k32_a and sl_b is bit-0 (even k_step)
     or bit-16 (odd k_step) aligned for independent k32_b.
     """
-    raw = bvt33_ldg_n32k64_raw(sb_ptr, lane, rate, l2_policy, use_noalloc, evict_first)
-    return bvt33_halo_n32k64_const(raw, lane, rate)
+    raw = bvt_ldg_n32k64_raw(sb_ptr, lane, rate, l2_policy, use_noalloc, evict_first)
+    return bvt_halo_n32k64_const(raw, lane, rate)
 
 
 @cute.jit
@@ -2648,7 +2648,7 @@ def _extract_n32k64_win(
 
 
 @cute.jit
-def bvt33_unpack_n32k64_qmma_ni(
+def bvt_unpack_n32k64_qmma_ni(
     sl,
     s_lut: Uint32,
     ni: cutlass.Constexpr[int],
@@ -2686,7 +2686,7 @@ def bvt33_unpack_n32k64_qmma_ni(
 
 
 @cute.jit
-def bvt33_dot_n32k64_h2x4_ni(
+def bvt_dot_n32k64_h2x4_ni(
     sl,
     s_lut: Uint32,
     x0: Uint32,
