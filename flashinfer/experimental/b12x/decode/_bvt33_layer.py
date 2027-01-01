@@ -74,7 +74,9 @@ from b12x._lib.intrinsics.conversion import (
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_cg_i32 as _ld_global_cg_i32,
-    ld_global_nc_u32,
+    ld_global_u8,
+    ld_global_u32,
+    ld_global_v4_f32,
     ld_global_v4_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
@@ -120,7 +122,6 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_ld_nc_f16_as_f32,
     b3_ld_nc_i64,
     b3_ld_nc_u8,
-    b3_ld_nc_u32,
     b3_ld_shared_f32,
     b3_ld_shared_i32,
     b3_ld_shared_u8,
@@ -152,7 +153,6 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b33_fma_f32,
     b33_hyb_d2_decode_u16,
     b33_hyb_octant_decode_u16,
-    b33_ld_nc_v4_u32,
     b33_mma_4x_e4m3_sfb127,
     b33_st_shared_v4_u32,
     b33_ue8m0_to_f32,
@@ -322,6 +322,13 @@ _BVT33_N32K64_RATE_K_STEP = (3, 4, 5, 6, 7, 8)
 _BVT33_HYB_SIGN_XOR_MODES = frozenset({"hash_msb_d2", "pair_msb_swap"})
 _BVT33_FC1_SPLITK_BUF_SLOTS = 640
 _BVT33_LUT_BYTES = 8192
+# Rollover threshold for the signed 32-bit local epoch counter (keeps cur_epoch in
+# [1, 0x7FFFFFFE], never negative and never 0, and cooperatively zeroes sync_bytes on wrap).
+_LOCAL_EPOCH_ROLLOVER = 0x7FFFFFFE
+# Non-zero positive 24-bit ready-tile epoch tag: bit 22 always set (0x00400000..0x007FFFFF),
+# so ((ep24 << 8) | tile_t) stays positive and can never collide with cleared 0x00000000 slots.
+_READY_TILE_EPOCH_MASK = 0x003FFFFF
+_READY_TILE_EPOCH_TAG = 0x00400000
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +370,7 @@ def _spin_wait_eq_i32_bvt(addr: Int64, expected: Int32, *, loc=None, ip=None) ->
 def _spin_wait_ready_tile_u32_bvt(
     addr: Int64, expected_epoch: Int32, *, loc=None, ip=None
 ) -> Int32:
-    """Spin on ready-tile slot ((epoch & 0x00FFFFFF) << 8) | tile_t with ``nanosleep.u32 64``."""
+    """Spin on ready-tile slot (ep24 << 8) | tile_t (ep24 != 0) with ``nanosleep.u32 64``."""
     return Int32(
         llvm.inline_asm(
             T.i32(),
@@ -393,27 +400,6 @@ def _spin_wait_ready_tile_u32_bvt(
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def _ld_global_v4_f32_nc(addr: Int64, *, loc=None, ip=None):
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
-        [Int64(addr).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,l",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
     )
 
 
@@ -1570,7 +1556,7 @@ def _bvt33_m16_stage_a_tok(
         if tid < Int32(16):
             tk = b3_ld_shared_i32(s_tok + Uint32(tid << Int32(2)))
             sf_w = (
-                b3_ld_nc_u32(
+                ld_global_u32(
                     scale_flat_i64
                     + Int64(tk) * Int64(hidden // 32)
                     + Int64(k128 << Int32(2))
@@ -1599,7 +1585,7 @@ def _bvt33_m16_stage_a_tok(
             row = tid - Int32(128)
             tk = b3_ld_shared_i32(s_tok + Uint32(row << Int32(2)))
             sf_w = (
-                b3_ld_nc_u32(
+                ld_global_u32(
                     scale_flat_i64
                     + Int64(tk) * Int64(hidden // 32)
                     + Int64(k128 << Int32(2))
@@ -1646,7 +1632,7 @@ def _bvt33_m16_stage_a_inter(
             sf_w = Uint32(0x7F7F7F7F)
             if tid < g_cnt:
                 pair = b3_ld_shared_i32(s_pair + Uint32(tid << Int32(2)))
-                sf_w = b3_ld_nc_u32(
+                sf_w = ld_global_u32(
                     inter_sf_i64
                     + Int64(pair) * Int64(sf_stride)
                     + Int64(k128 << Int32(2))
@@ -1673,7 +1659,7 @@ def _bvt33_m16_stage_a_inter(
             sf_w = Uint32(0x7F7F7F7F)
             if row < g_cnt:
                 pair = b3_ld_shared_i32(s_pair + Uint32(row << Int32(2)))
-                sf_w = b3_ld_nc_u32(
+                sf_w = ld_global_u32(
                     inter_sf_i64
                     + Int64(pair) * Int64(sf_stride)
                     + Int64(k128 << Int32(2))
@@ -4341,7 +4327,7 @@ class Bvt33DecodeLayerKernel:
             )
             vi = tid
             while vi < n_v4:
-                v0, v1, v2, v3 = b33_ld_nc_v4_u32(src_x0 + Int64(vi) * Int64(16))
+                v0, v1, v2, v3 = ld_global_v4_u32(src_x0 + Int64(vi) * Int64(16))
                 b33_st_shared_v4_u32(s_x0 + Uint32(vi << Int32(4)), v0, v1, v2, v3)
                 vi += Int32(128)
             src_sf0 = (
@@ -4351,7 +4337,9 @@ class Bvt33DecodeLayerKernel:
             )
             si = tid
             while si < chunk_k32:
-                b3_st_shared_u8(s_sf0 + Uint32(si), b3_ld_nc_u8(src_sf0 + Int64(si)))
+                b3_st_shared_u8(
+                    s_sf0 + Uint32(si), Uint32(ld_global_u8(src_sf0 + Int64(si)))
+                )
                 si += Int32(128)
             cute.arch.sync_threads()
 
@@ -4513,9 +4501,9 @@ class Bvt33DecodeLayerKernel:
             )
             vi = tid
             while vi < n_v4:
-                v0, v1, v2, v3 = b33_ld_nc_v4_u32(src_x0 + Int64(vi) * Int64(16))
+                v0, v1, v2, v3 = ld_global_v4_u32(src_x0 + Int64(vi) * Int64(16))
                 b33_st_shared_v4_u32(s_x0 + Uint32(vi << Int32(4)), v0, v1, v2, v3)
-                w0, w1, w2, w3 = b33_ld_nc_v4_u32(src_x1 + Int64(vi) * Int64(16))
+                w0, w1, w2, w3 = ld_global_v4_u32(src_x1 + Int64(vi) * Int64(16))
                 b33_st_shared_v4_u32(s_x1 + Uint32(vi << Int32(4)), w0, w1, w2, w3)
                 vi += Int32(128)
             src_sf0 = (
@@ -4530,8 +4518,12 @@ class Bvt33DecodeLayerKernel:
             )
             si = tid
             while si < chunk_k32:
-                b3_st_shared_u8(s_sf0 + Uint32(si), b3_ld_nc_u8(src_sf0 + Int64(si)))
-                b3_st_shared_u8(s_sf1 + Uint32(si), b3_ld_nc_u8(src_sf1 + Int64(si)))
+                b3_st_shared_u8(
+                    s_sf0 + Uint32(si), Uint32(ld_global_u8(src_sf0 + Int64(si)))
+                )
+                b3_st_shared_u8(
+                    s_sf1 + Uint32(si), Uint32(ld_global_u8(src_sf1 + Int64(si)))
+                )
                 si += Int32(128)
             cute.arch.sync_threads()
 
@@ -5068,10 +5060,10 @@ class Bvt33DecodeLayerKernel:
                         r_addr = task_base + (
                             Int64(sp) * Int64(g_cnt) + Int64(rr)
                         ) * Int64(256 * 4)
-                        pg0, pg1, pg2, pg3 = _ld_global_v4_f32_nc(
+                        pg0, pg1, pg2, pg3 = ld_global_v4_f32(
                             r_addr + Int64(col) * Int64(4)
                         )
-                        pu0, pu1, pu2, pu3 = _ld_global_v4_f32_nc(
+                        pu0, pu1, pu2, pu3 = ld_global_v4_f32(
                             r_addr + Int64(Int32(128) + col) * Int64(4)
                         )
                         g0 = g0 + pg0
@@ -5463,14 +5455,16 @@ class Bvt33DecodeLayerKernel:
             src_x0 = ia_i64 + Int64(pair0) * Int64(self.inter_pad)
             vi = tid
             while vi < Int32(n_v4):
-                v0, v1, v2, v3 = b33_ld_nc_v4_u32(src_x0 + Int64(vi) * Int64(16))
+                v0, v1, v2, v3 = ld_global_v4_u32(src_x0 + Int64(vi) * Int64(16))
                 b33_st_shared_v4_u32(s_x0 + Uint32(vi << Int32(4)), v0, v1, v2, v3)
                 vi += Int32(128)
             n_sf = self.inter_local // 32
             src_sf0 = isf_i64 + Int64(pair0) * Int64(sf_stride)
             si = tid
             while si < Int32(n_sf):
-                b3_st_shared_u8(s_sf0 + Uint32(si), b3_ld_nc_u8(src_sf0 + Int64(si)))
+                b3_st_shared_u8(
+                    s_sf0 + Uint32(si), Uint32(ld_global_u8(src_sf0 + Int64(si)))
+                )
                 si += Int32(128)
             cute.arch.sync_threads()
 
@@ -5626,9 +5620,9 @@ class Bvt33DecodeLayerKernel:
             src_x1 = ia_i64 + Int64(pair1) * Int64(self.inter_pad)
             vi = tid
             while vi < Int32(n_v4):
-                v0, v1, v2, v3 = b33_ld_nc_v4_u32(src_x0 + Int64(vi) * Int64(16))
+                v0, v1, v2, v3 = ld_global_v4_u32(src_x0 + Int64(vi) * Int64(16))
                 b33_st_shared_v4_u32(s_x0 + Uint32(vi << Int32(4)), v0, v1, v2, v3)
-                w0, w1, w2, w3 = b33_ld_nc_v4_u32(src_x1 + Int64(vi) * Int64(16))
+                w0, w1, w2, w3 = ld_global_v4_u32(src_x1 + Int64(vi) * Int64(16))
                 b33_st_shared_v4_u32(s_x1 + Uint32(vi << Int32(4)), w0, w1, w2, w3)
                 vi += Int32(128)
             n_sf = self.inter_local // 32
@@ -5636,8 +5630,12 @@ class Bvt33DecodeLayerKernel:
             src_sf1 = isf_i64 + Int64(pair1) * Int64(sf_stride)
             si = tid
             while si < Int32(n_sf):
-                b3_st_shared_u8(s_sf0 + Uint32(si), b3_ld_nc_u8(src_sf0 + Int64(si)))
-                b3_st_shared_u8(s_sf1 + Uint32(si), b3_ld_nc_u8(src_sf1 + Int64(si)))
+                b3_st_shared_u8(
+                    s_sf0 + Uint32(si), Uint32(ld_global_u8(src_sf0 + Int64(si)))
+                )
+                b3_st_shared_u8(
+                    s_sf1 + Uint32(si), Uint32(ld_global_u8(src_sf1 + Int64(si)))
+                )
                 si += Int32(128)
             cute.arch.sync_threads()
 
@@ -7371,9 +7369,10 @@ class Bvt33DecodeLayerKernel:
                 if nv_init < eff_rows_init:
                     eff_rows_init = nv_init
             smem_flag[0] = eff_rows_init
-            smem_flag[8] = ld_global_acquire_i32(
+            raw_epoch = ld_global_acquire_i32(
                 (Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off))
             )
+            smem_flag[8] = raw_epoch
             smem_flag[15] = Int32(gdim)
             gen_init = Uint32(0)
             if const_expr(self.world_size > 1):
@@ -7389,11 +7388,50 @@ class Bvt33DecodeLayerKernel:
             ent_sense = (
                 Int64(scratch_ptr.toint()) + Int64(layout.epoch_word_off) + Int64(256)
             )
+            is_epoch_rollover = (raw_epoch >= Int32(_LOCAL_EPOCH_ROLLOVER)) or (
+                raw_epoch < Int32(0)
+            )
             prev_ent = _atomic_add_acq_rel_gpu_i32(ent_cnt, Int32(1))
-            if prev_ent == Int32(gdim) - Int32(1):
-                _st_relaxed_gpu_i32(ent_cnt, Int32(0))
-                st_global_release_i32(ent_sense, smem_flag[8] + Int32(1))
+            if is_epoch_rollover:
+                if prev_ent == Int32(gdim) - Int32(1):
+                    _st_relaxed_gpu_i32(ent_cnt, Int32(0))
+                    st_global_release_i32(ent_sense, Int32(-1))
+                else:
+                    _spin_wait_eq_i32(ent_sense, Int32(-1))
+            else:
+                if prev_ent == Int32(gdim) - Int32(1):
+                    _st_relaxed_gpu_i32(ent_cnt, Int32(0))
+                    st_global_release_i32(ent_sense, raw_epoch + Int32(1))
         cute.arch.sync_threads()
+        if (smem_flag[8] >= Int32(_LOCAL_EPOCH_ROLLOVER)) or (smem_flag[8] < Int32(0)):
+            # Rollover (once every 2^31 - 2 launches): cooperatively zero all sync/sense
+            # words outside [epoch_word_off, epoch_word_off + 384) so wrapping back to
+            # epoch 1 can never collide with stale sense values from earlier launches.
+            n_sync_words = Int32(layout.sync_bytes // 4)
+            ep_lo_w = Int32(layout.epoch_word_off // 4)
+            ep_hi_w = Int32((layout.epoch_word_off + 384) // 4)
+            w_idx = cta * Int32(self.threads) + tid
+            w_step = Int32(gdim) * Int32(self.threads)
+            scratch_base_r = Int64(scratch_ptr.toint())
+            while w_idx < n_sync_words:
+                if (w_idx < ep_lo_w) or (w_idx >= ep_hi_w):
+                    _st_relaxed_gpu_i32(
+                        scratch_base_r + Int64(w_idx) * Int64(4), Int32(0)
+                    )
+                w_idx += w_step
+            fence_acq_rel_gpu()
+            cute.arch.sync_threads()
+            if tid == Int32(0):
+                ent_cnt_r = scratch_base_r + Int64(layout.epoch_word_off) + Int64(128)
+                ent_sense_r = scratch_base_r + Int64(layout.epoch_word_off) + Int64(256)
+                prev_ent_r = _atomic_add_acq_rel_gpu_i32(ent_cnt_r, Int32(1))
+                if prev_ent_r == Int32(gdim) - Int32(1):
+                    _st_relaxed_gpu_i32(ent_cnt_r, Int32(0))
+                    st_global_release_i32(ent_sense_r, Int32(1))
+                else:
+                    _spin_wait_eq_i32(ent_sense_r, Int32(1))
+                smem_flag[8] = Int32(0)
+            cute.arch.sync_threads()
         rows = smem_flag[0]
 
         # PHASE 0 & PHASE 1 (Full Layer Only):
@@ -8634,6 +8672,13 @@ class Bvt33DecodeLayerKernel:
                                 + Int64(tile_t_p1) * Int64(128),
                                 Int32(0),
                             )
+                            if const_expr(self.num_tiles <= 96):
+                                _st_relaxed_gpu_i32(
+                                    Int64(scratch_ptr.toint())
+                                    + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                                    + Int64(tile_t_p1) * Int64(4),
+                                    Int32(0),
+                                )
                 if const_expr(self.is_small_m):
                     _producer_barrier(
                         _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
@@ -8779,6 +8824,13 @@ class Bvt33DecodeLayerKernel:
                                 + Int64(tile_t_p1) * Int64(128),
                                 Int32(0),
                             )
+                            if const_expr(self.num_tiles <= 96):
+                                _st_relaxed_gpu_i32(
+                                    Int64(scratch_ptr.toint())
+                                    + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                                    + Int64(tile_t_p1) * Int64(4),
+                                    Int32(0),
+                                )
                     _producer_barrier(
                         _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
                         _sptr(scratch_ptr, Int32, layout.sync_sense_off),
@@ -9081,6 +9133,13 @@ class Bvt33DecodeLayerKernel:
                             + Int64(t_rst0) * Int64(128),
                             Int32(0),
                         )
+                        if const_expr(self.num_tiles <= 96):
+                            _st_relaxed_gpu_i32(
+                                Int64(scratch_ptr.toint())
+                                + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                                + Int64(t_rst0) * Int64(4),
+                                Int32(0),
+                            )
                         t_rst0 += Int32(self.num_warps * 32)
                 fence_acq_rel_gpu()
                 _persistent_grid_barrier(
@@ -9129,6 +9188,7 @@ class Bvt33DecodeLayerKernel:
                 max_abs = fmax_f32(
                     max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2)
                 )
+                max_abs = fmax_f32(max_abs, Float32(1e-4))
                 _, sc_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
                 if max_abs == Float32(0.0):
                     sc_byte = Uint32(127)
@@ -9189,6 +9249,13 @@ class Bvt33DecodeLayerKernel:
                         + Int64(t_rst1) * Int64(128),
                         Int32(0),
                     )
+                    if const_expr(self.num_tiles <= 96):
+                        _st_relaxed_gpu_i32(
+                            Int64(scratch_ptr.toint())
+                            + Int64(layout.ffn_dag_ctrl_off + 13 * 128)
+                            + Int64(t_rst1) * Int64(4),
+                            Int32(0),
+                        )
                     t_rst1 += Int32(self.num_warps * 32)
             _persistent_grid_barrier(
                 _sptr(scratch_ptr, Int32, layout.sync_cnt_off),
@@ -12188,7 +12255,10 @@ class Bvt33DecodeLayerKernel:
                                     + Int64(layout.ffn_dag_ctrl_off + 11 * 128),
                                     Int32(1),
                                 )
-                                ep24 = (smem_flag[8] + Int32(1)) & Int32(0x00FFFFFF)
+                                ep24 = (
+                                    (smem_flag[8] + Int32(1))
+                                    & Int32(_READY_TILE_EPOCH_MASK)
+                                ) | Int32(_READY_TILE_EPOCH_TAG)
                                 st_global_release_i32(
                                     (
                                         Int64(scratch_ptr.toint())
@@ -12439,7 +12509,10 @@ class Bvt33DecodeLayerKernel:
                     tile_t = tile_slot
                     if total_p4_batches > Int32(0):
                         if tid == Int32(0):
-                            ep24_w = (smem_flag[8] + Int32(1)) & Int32(0x00FFFFFF)
+                            ep24_w = (
+                                (smem_flag[8] + Int32(1))
+                                & Int32(_READY_TILE_EPOCH_MASK)
+                            ) | Int32(_READY_TILE_EPOCH_TAG)
                             smem_flag[6] = _spin_wait_ready_tile_u32_bvt(
                                 (
                                     Int64(scratch_ptr.toint())
