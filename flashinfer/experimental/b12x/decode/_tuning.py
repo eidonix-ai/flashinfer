@@ -14,9 +14,7 @@ from ._tile_ar import _SUPPORTED_WIRE_MODES, resolve_tile_ar_transport
 class DecodeLayerQuery:
     """Immutable specialization query for persistent SM120 post-attention decode."""
 
-    backend: str = (
-        "w4a8"  # "w4a8" | "w4a8_ffn" | "trellismx_p8" | "bvt33" | "bvt33_ffn"
-    )
+    backend: str = "w4a8"  # "w4a8" | "w4a8_ffn" | "trellismx_p8" | "bvt" | "bvt_ffn"
     hidden_size: int = 5120
     inter_local: int = 576
     experts: int = 384
@@ -34,6 +32,7 @@ class DecodeLayerQuery:
     epilogue_mode: int = 0
     has_attn_fn: bool = True
     run_ffn_fn: bool = True
+    use_mhc: bool = True
     write_stream_mean: bool = False
     has_token_scale: bool = False
     fuse_inv_rope: bool = True
@@ -57,6 +56,12 @@ class DecodeLayerQuery:
     swiglu_limit: float | None = None
     tile_layout: str = "hyb_n32k64"
     sign_xor_mode: str = "hash_msb_d2"
+    w1_sign_xor_mode: str | None = None
+    w2_sign_xor_mode: str | None = None
+    allow_dual2_w1: bool = False
+    allow_dual2_w2: bool = False
+    allow_dual2_hi_w1: bool = False
+    allow_dual2_hi_w2: bool = False
     lut_entries: int = 4096
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
@@ -76,7 +81,7 @@ def _default_config(query: DecodeLayerQuery, _device=None) -> DecodeLayerConfig:
     transport, _ = resolve_tile_ar_transport(
         query.max_tokens,
         query.world_size,
-        kind=("mlp" if query.backend in ("w4a8_ffn", "bvt33_ffn") else "attn"),
+        kind=("mlp" if query.backend in ("w4a8_ffn", "bvt_ffn") else "attn"),
     )
     return DecodeLayerConfig(
         transport=transport,
@@ -108,10 +113,10 @@ from ._tile_ar import validate_decode_geometry  # noqa: E402
 def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
     if not isinstance(query, DecodeLayerQuery):
         raise TypeError("query must be DecodeLayerQuery")
-    if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8", "bvt33", "bvt33_ffn"):
+    if query.backend not in ("w4a8", "w4a8_ffn", "trellismx_p8", "bvt", "bvt_ffn"):
         raise ValueError(
             "DecodeLayerQuery requires concrete backend in "
-            f"('w4a8', 'w4a8_ffn', 'trellismx_p8', 'bvt33', 'bvt33_ffn'), got {query.backend!r}"
+            f"('w4a8', 'w4a8_ffn', 'trellismx_p8', 'bvt', 'bvt_ffn'), got {query.backend!r}"
         )
     if isinstance(query.rank, bool) or not isinstance(query.rank, int):
         raise ValueError(
@@ -120,6 +125,10 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
     if query.wire_mode not in _SUPPORTED_WIRE_MODES:
         raise ValueError(
             f"invalid wire_mode {query.wire_mode!r}; expected one of {_SUPPORTED_WIRE_MODES}"
+        )
+    if not query.use_mhc and query.backend != "bvt_ffn":
+        raise ValueError(
+            f"DecodeLayerQuery use_mhc=False requires backend='bvt_ffn', got {query.backend!r}"
         )
     validate_decode_geometry(
         backend=query.backend,
@@ -175,7 +184,7 @@ def _parameters(query: DecodeLayerQuery, _device=None) -> dict[str, tuple[object
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=24,
+    query_schema_version=26,
     config_schema_version=23,
     query_fields=frozenset(DecodeLayerQuery.__dataclass_fields__),
     config_fields=frozenset(DecodeLayerConfig.__dataclass_fields__),

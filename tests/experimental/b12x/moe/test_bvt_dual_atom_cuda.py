@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-"""SM120/SM121 CUDA tests for BVT33 external stream pool and dual-atom decode megakernel."""
+"""SM120/SM121 CUDA tests for BVT external stream pool and dual-atom decode megakernel."""
 
 from __future__ import annotations
 
@@ -9,16 +9,16 @@ import subprocess
 import pytest
 import torch
 
-from b12x.moe._shared.p8.bvt33 import (
-    Bvt33DualAtomDecodeKernel,
-    Bvt33Pair8kMultiAtomTPMoE,
-    Bvt33Pair8kNativeTPMoE,
-    bvt33_capacity_scratch_nbytes,
+from b12x.moe._shared.p8.bvt import (
+    BvtDualAtomDecodeKernel,
+    BvtMultiAtomTPMoE,
+    BvtNativeTPMoE,
+    bvt_capacity_scratch_nbytes,
 )
-from b12x.moe._shared.p8.bvt33.lut import CODEC_CONTRACT_PAIR_E4M3_V1
-from b12x.moe._shared.p8.bvt33.ops import N32K64_RATE_SB_BYTES
+from b12x.moe._shared.p8.bvt.lut import CODEC_CONTRACT_PAIR_E4M3_V1
+from b12x.moe._shared.p8.bvt.ops import N32K64_RATE_SB_BYTES
 
-BVT33_RATES = (0, 1, 3, 5, 6, 7)
+BVT_RATES = (0, 1, 3, 5, 6, 7)
 
 
 def _is_sm12x() -> bool:
@@ -91,7 +91,7 @@ def _meta_n32k64(
     world_size: int = 2,
 ) -> dict[str, str]:
     return {
-        "schema": "bvt33-pair8k-e4m3-tp2.v1",
+        "schema": "bvt-pair8k-e4m3-tp2.v1",
         "codec_contract": CODEC_CONTRACT_PAIR_E4M3_V1,
         "activation": "silu",
         "gated": "1",
@@ -109,7 +109,7 @@ def _meta_n32k64(
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires SM120/SM121 GPU")
-def test_bvt33_external_pool_64bit_offsets_gt_4gib():
+def test_bvt_external_pool_64bit_offsets_gt_4gib():
     """Verify 64-bit byte offsets > 4 GiB into an external pool match resident 0-ULP."""
     dev = torch.device("cuda", torch.cuda.current_device())
     free_bytes, _ = torch.cuda.mem_get_info(dev)
@@ -118,7 +118,7 @@ def test_bvt33_external_pool_64bit_offsets_gt_4gib():
         pytest.skip(f"Need >= 6.1 GiB free VRAM for >4 GiB pool test, got {free_bytes}")
 
     experts, hidden, inter_local, topk = 12, 1024, 256, 4
-    rates = [BVT33_RATES[e % len(BVT33_RATES)] for e in range(experts)]
+    rates = [BVT_RATES[e % len(BVT_RATES)] for e in range(experts)]
     payload = _build_synthetic_n32k64_atom_payload(
         experts=experts,
         hidden=hidden,
@@ -128,7 +128,7 @@ def test_bvt33_external_pool_64bit_offsets_gt_4gib():
     )
     meta = _meta_n32k64(experts=experts, hidden=hidden, inter_local=inter_local)
 
-    rt_res = Bvt33Pair8kNativeTPMoE(
+    rt_res = BvtNativeTPMoE(
         payload,
         meta,
         layer=0,
@@ -142,7 +142,7 @@ def test_bvt33_external_pool_64bit_offsets_gt_4gib():
         sign_xor_mode="hash_msb_d2",
         use_pdl=True,
     )
-    rt_ext = Bvt33Pair8kNativeTPMoE(
+    rt_ext = BvtNativeTPMoE(
         {
             "w1_expert_rates": payload["w1_expert_rates"],
             "w2_expert_rates": payload["w2_expert_rates"],
@@ -194,12 +194,12 @@ def test_bvt33_external_pool_64bit_offsets_gt_4gib():
                 dim=-1,
             )
             scr_res = torch.empty(
-                (bvt33_capacity_scratch_nbytes(rt_res.program_spec, m),),
+                (bvt_capacity_scratch_nbytes(rt_res.program_spec, m),),
                 dtype=torch.uint8,
                 device=dev,
             )
             scr_ext = torch.empty(
-                (bvt33_capacity_scratch_nbytes(rt_ext.program_spec, m),),
+                (bvt_capacity_scratch_nbytes(rt_ext.program_spec, m),),
                 dtype=torch.uint8,
                 device=dev,
             )
@@ -218,11 +218,11 @@ def test_bvt33_external_pool_64bit_offsets_gt_4gib():
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires SM120/SM121 GPU")
-def test_bvt33_dual_atom_megakernel_parity_and_prefill():
+def test_bvt_dual_atom_megakernel_parity_and_prefill():
     """Verify single-launch dual-atom megakernel parity across M=1..128 + prefill M=256."""
     dev = torch.device("cuda", torch.cuda.current_device())
     experts, hidden, inter_local, topk = 18, 1024, 256, 6
-    rates = [BVT33_RATES[e % len(BVT33_RATES)] for e in range(experts)]
+    rates = [BVT_RATES[e % len(BVT_RATES)] for e in range(experts)]
     p0 = _build_synthetic_n32k64_atom_payload(
         experts=experts, hidden=hidden, inter_local=inter_local, rates=rates, seed=101
     )
@@ -239,7 +239,7 @@ def test_bvt33_dual_atom_megakernel_parity_and_prefill():
         experts=experts, hidden=hidden, inter_local=inter_local, tp_rank=1
     )
 
-    a0 = Bvt33Pair8kNativeTPMoE(
+    a0 = BvtNativeTPMoE(
         p0,
         m0,
         layer=0,
@@ -253,7 +253,7 @@ def test_bvt33_dual_atom_megakernel_parity_and_prefill():
         sign_xor_mode="hash_msb_d2",
         use_pdl=True,
     )
-    a1 = Bvt33Pair8kNativeTPMoE(
+    a1 = BvtNativeTPMoE(
         p1,
         m1,
         layer=0,
@@ -267,14 +267,14 @@ def test_bvt33_dual_atom_megakernel_parity_and_prefill():
         sign_xor_mode="hash_msb_d2",
         use_pdl=True,
     )
-    multi = Bvt33Pair8kMultiAtomTPMoE([a0, a1])
+    multi = BvtMultiAtomTPMoE([a0, a1])
 
     max_m = 256
     scratch_dual = torch.empty(
         (multi.scratch_specs(dev, max_m)[0].nbytes,), dtype=torch.uint8, device=dev
     )
     scratch_ref = torch.empty(
-        (bvt33_capacity_scratch_nbytes(a0.program_spec, max_m),),
+        (bvt_capacity_scratch_nbytes(a0.program_spec, max_m),),
         dtype=torch.uint8,
         device=dev,
     )
@@ -311,11 +311,11 @@ def test_bvt33_dual_atom_megakernel_parity_and_prefill():
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires SM120/SM121 GPU")
-def test_bvt33_dual_atom_hit_miss_two_pass_and_early_exit():
+def test_bvt_dual_atom_hit_miss_two_pass_and_early_exit():
     """Verify two-pass hit/miss overlap and 100%-hit early-exit zero-write preservation."""
     dev = torch.device("cuda", torch.cuda.current_device())
     experts, hidden, inter_local, topk = 18, 1024, 256, 6
-    rates = [BVT33_RATES[e % len(BVT33_RATES)] for e in range(experts)]
+    rates = [BVT_RATES[e % len(BVT_RATES)] for e in range(experts)]
     p0 = _build_synthetic_n32k64_atom_payload(
         experts=experts, hidden=hidden, inter_local=inter_local, rates=rates, seed=303
     )
@@ -329,7 +329,7 @@ def test_bvt33_dual_atom_hit_miss_two_pass_and_early_exit():
         experts=experts, hidden=hidden, inter_local=inter_local, tp_rank=1
     )
 
-    a0 = Bvt33Pair8kNativeTPMoE(
+    a0 = BvtNativeTPMoE(
         {
             "w1_expert_rates": p0["w1_expert_rates"],
             "w2_expert_rates": p0["w2_expert_rates"],
@@ -349,7 +349,7 @@ def test_bvt33_dual_atom_hit_miss_two_pass_and_early_exit():
         use_pdl=True,
         external_stream_pool=True,
     )
-    a1 = Bvt33Pair8kNativeTPMoE(
+    a1 = BvtNativeTPMoE(
         {
             "w1_expert_rates": p1["w1_expert_rates"],
             "w2_expert_rates": p1["w2_expert_rates"],
@@ -369,7 +369,7 @@ def test_bvt33_dual_atom_hit_miss_two_pass_and_early_exit():
         use_pdl=True,
         external_stream_pool=True,
     )
-    multi = Bvt33Pair8kMultiAtomTPMoE([a0, a1])
+    multi = BvtMultiAtomTPMoE([a0, a1])
 
     # Pack [atom0_w1 | atom0_w2 | atom1_w1 | atom1_w2] per expert in a single pool slab.
     n_k64_w1 = hidden // 64
@@ -492,8 +492,8 @@ def test_bvt33_dual_atom_hit_miss_two_pass_and_early_exit():
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires SM120/SM121 GPU")
-def test_bvt33_dual_atom_zero_spills_cuobjdump(tmp_path, monkeypatch):
-    """Verify Bvt33DualAtomDecodeKernel compiles with 0 B stack frame / 0 spills."""
+def test_bvt_dual_atom_zero_spills_cuobjdump(tmp_path, monkeypatch):
+    """Verify BvtDualAtomDecodeKernel compiles with 0 B stack frame / 0 spills."""
     import b12x._lib.compiler as b12x_comp
     from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
@@ -508,12 +508,12 @@ def test_bvt33_dual_atom_zero_spills_cuobjdump(tmp_path, monkeypatch):
     if cuobjdump is None:
         pytest.skip("cuobjdump not found")
 
-    cache_dir = tmp_path / "bvt33_dual_atom_cubin"
+    cache_dir = tmp_path / "bvt_dual_atom_cubin"
     cache_dir.mkdir()
     monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
     b12x_comp.clear_compile_cache()
     try:
-        kern = Bvt33DualAtomDecodeKernel(
+        kern = BvtDualAtomDecodeKernel(
             experts=384,
             topk=6,
             hidden=4096,
@@ -535,7 +535,7 @@ def test_bvt33_dual_atom_zero_spills_cuobjdump(tmp_path, monkeypatch):
             *args,
             options=f"--opt-level 3 --ptxas-options=--maxrregcount={kern.max_rregcount}",
             compile_spec=KernelCompileSpec.from_key(
-                "tests.bvt33_dual_atom_zero_spills", 1, (384, 6, 4096, 768)
+                "tests.bvt_dual_atom_zero_spills", 1, (384, 6, 4096, 768)
             ),
         )
         objs = sorted(cache_dir.rglob("*.o"))

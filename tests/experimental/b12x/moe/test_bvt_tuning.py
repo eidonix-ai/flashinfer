@@ -9,13 +9,13 @@ import pytest
 import torch
 
 from b12x.moe import fused_moe
-from b12x.moe._shared.p8.bvt33.tuning import (
-    BVT33_BACKEND,
-    BVT33_TUNING,
-    Bvt33LaunchConfig,
-    Bvt33Query,
-    _bvt33_equivalence_key,
-    bvt33_launch_spec,
+from b12x.moe._shared.p8.bvt.tuning import (
+    BVT_BACKEND,
+    BVT_TUNING,
+    BvtLaunchConfig,
+    BvtQuery,
+    _bvt_equivalence_key,
+    bvt_launch_spec,
 )
 from b12x.moe.fused_moe.trellismx_p8 import (
     P8LaunchConfig,
@@ -52,10 +52,10 @@ def _query(
     top_k: int = 6,
     deterministic_prefill: bool = False,
     **kwargs,
-) -> Bvt33Query:
-    return Bvt33Query(
-        backend=BVT33_BACKEND,
-        package="b12x.bvt33",
+) -> BvtQuery:
+    return BvtQuery(
+        backend=BVT_BACKEND,
+        package="b12x.bvt",
         options="default",
         num_experts=384,
         hidden_size=5120,
@@ -69,49 +69,49 @@ def _query(
     )
 
 
-def test_bvt33_tuning_contract_schema_and_defaults() -> None:
-    assert BVT33_TUNING.component_id == "moe.decode"
-    assert BVT33_TUNING.config_fields == frozenset(
+def test_bvt_tuning_contract_schema_and_defaults() -> None:
+    assert BVT_TUNING.component_id == "moe.decode"
+    assert BVT_TUNING.config_fields == frozenset(
         {"backend", "arm", "use_noalloc", "m16_w2_schedule"}
     )
 
     for dev in (_SM121_40, _SM121_48, _SM120_170, _SM120_188):
         for tokens in (1, 2, 4, 8, 16, 32, 128, 512, 1024, 2048, 4096):
             q = _query(tokens)
-            BVT33_TUNING.validate_query(q, dev)
-            default_cfg = BVT33_TUNING.default_config(q, dev)
-            BVT33_TUNING.validate_config(q, default_cfg, dev)
-            round_trip = Bvt33LaunchConfig.from_config(default_cfg.to_dict())
+            BVT_TUNING.validate_query(q, dev)
+            default_cfg = BVT_TUNING.default_config(q, dev)
+            BVT_TUNING.validate_config(q, default_cfg, dev)
+            round_trip = BvtLaunchConfig.from_config(default_cfg.to_dict())
             assert round_trip == default_cfg
 
-            choices = [cfg for _, cfg in BVT33_TUNING.choices(q, dev)]
+            choices = [cfg for _, cfg in BVT_TUNING.choices(q, dev)]
             assert len(choices) >= 2
             assert default_cfg in choices
             for cfg in choices:
-                BVT33_TUNING.validate_config(q, cfg, dev)
+                BVT_TUNING.validate_config(q, cfg, dev)
 
-    assert BVT33_TUNING.default_config(_query(4096), _SM121_40).arm == "ws_fp16"
-    assert BVT33_TUNING.default_config(_query(4096), _SM121_48).arm == "ws_fp16"
-    assert BVT33_TUNING.default_config(_query(4096), _SM120_188).arm == "ws_f32"
+    assert BVT_TUNING.default_config(_query(4096), _SM121_40).arm == "ws_fp16"
+    assert BVT_TUNING.default_config(_query(4096), _SM121_48).arm == "ws_fp16"
+    assert BVT_TUNING.default_config(_query(4096), _SM120_188).arm == "ws_f32"
 
     for dev in (_SM121_40, _SM121_48, _SM120_170, _SM120_188):
-        c4096 = {cfg for _, cfg in BVT33_TUNING.choices(_query(4096), dev)}
+        c4096 = {cfg for _, cfg in BVT_TUNING.choices(_query(4096), dev)}
         assert c4096 == {
-            Bvt33LaunchConfig(arm="ws_fp16", use_noalloc=False),
-            Bvt33LaunchConfig(arm="ws_fp16", use_noalloc=True),
-            Bvt33LaunchConfig(arm="ws_f32", use_noalloc=False),
-            Bvt33LaunchConfig(arm="ws_f32", use_noalloc=True),
+            BvtLaunchConfig(arm="ws_fp16", use_noalloc=False),
+            BvtLaunchConfig(arm="ws_fp16", use_noalloc=True),
+            BvtLaunchConfig(arm="ws_f32", use_noalloc=False),
+            BvtLaunchConfig(arm="ws_f32", use_noalloc=True),
         }
 
     c16_def = [
         cfg
-        for _, cfg in BVT33_TUNING.choices(
+        for _, cfg in BVT_TUNING.choices(
             _query(16, effort=AutotuneEffort.DEFAULT.value), _SM121_48
         )
     ]
     c16_aud = [
         cfg
-        for _, cfg in BVT33_TUNING.choices(
+        for _, cfg in BVT_TUNING.choices(
             _query(16, effort=AutotuneEffort.AUDIT.value), _SM121_48
         )
     ]
@@ -128,7 +128,7 @@ def test_bvt33_tuning_contract_schema_and_defaults() -> None:
         ("hyb_n32k64", "hash_msb_d2", False),
     ],
 )
-def test_bvt33_dec_n8_is_only_offered_for_n16k128(
+def test_bvt_dec_n8_is_only_offered_for_n16k128(
     tile_layout: str, sign_xor_mode: str, allowed: bool
 ) -> None:
     for dev in (_SM121_48, _SM120_188):
@@ -140,59 +140,57 @@ def test_bvt33_dec_n8_is_only_offered_for_n16k128(
                     tile_layout=tile_layout,
                     sign_xor_mode=sign_xor_mode,
                 )
-                arms = {cfg.arm for _, cfg in BVT33_TUNING.choices(q, dev)}
+                arms = {cfg.arm for _, cfg in BVT_TUNING.choices(q, dev)}
                 assert "dec_n16" in arms
                 assert ("dec_n8" in arms) is allowed
-                assert BVT33_TUNING.default_config(q, dev).arm in arms
-                config = Bvt33LaunchConfig(arm="dec_n8")
+                assert BVT_TUNING.default_config(q, dev).arm in arms
+                config = BvtLaunchConfig(arm="dec_n8")
                 if allowed:
-                    BVT33_TUNING.validate_config(q, config, dev)
+                    BVT_TUNING.validate_config(q, config, dev)
                 else:
                     with pytest.raises(ValueError, match="dec_n8"):
-                        BVT33_TUNING.validate_config(q, config, dev)
+                        BVT_TUNING.validate_config(q, config, dev)
 
 
-def test_bvt33_tuning_validation_rejects_illegal_configs() -> None:
+def test_bvt_tuning_validation_rejects_illegal_configs() -> None:
     with pytest.raises(ValueError, match="routed"):
-        BVT33_TUNING.validate_config(
-            _query(64), Bvt33LaunchConfig(arm="dec_n8"), _SM121_48
-        )
+        BVT_TUNING.validate_config(_query(64), BvtLaunchConfig(arm="dec_n8"), _SM121_48)
     with pytest.raises(ValueError, match="m16_w2_schedule"):
-        Bvt33LaunchConfig(arm="ws_fp16", m16_w2_schedule="5c96r")
-    with pytest.raises(ValueError, match="unsupported BVT33 backend"):
-        Bvt33LaunchConfig(backend="wrong")
+        BvtLaunchConfig(arm="ws_fp16", m16_w2_schedule="5c96r")
+    with pytest.raises(ValueError, match="unsupported BVT backend"):
+        BvtLaunchConfig(backend="wrong")
     with pytest.raises(TypeError, match="use_noalloc"):
-        Bvt33LaunchConfig.from_config({"use_noalloc": "false"})
+        BvtLaunchConfig.from_config({"use_noalloc": "false"})
     with pytest.raises(ValueError, match="deterministic_prefill"):
-        BVT33_TUNING.validate_config(
+        BVT_TUNING.validate_config(
             _query(4096, deterministic_prefill=True),
-            Bvt33LaunchConfig(arm="ws_f32"),
+            BvtLaunchConfig(arm="ws_f32"),
             _SM120_188,
         )
 
 
-def test_bvt33_launch_spec_accepts_legacy_p8_config_gracefully() -> None:
-    from b12x.moe._shared.p8.bvt33.runtime import Bvt33ProgramSpec
+def test_bvt_launch_spec_accepts_legacy_p8_config_gracefully() -> None:
+    from b12x.moe._shared.p8.bvt.runtime import BvtProgramSpec
 
-    base = Bvt33ProgramSpec(experts=384, hidden=5120, intermediate=1152, topk=6)
-    assert bvt33_launch_spec(base, None) is base
-    assert bvt33_launch_spec(base, P8LaunchConfig()) is base
-    with pytest.raises(TypeError, match="BVT33 config"):
-        bvt33_launch_spec(base, {"arm": "ws_fp16"})
-    with pytest.raises(TypeError, match="BVT33 config"):
-        bvt33_launch_spec(base, "ws_fp16")
-    tuned = bvt33_launch_spec(base, Bvt33LaunchConfig(arm="ws_fp16", use_noalloc=True))
+    base = BvtProgramSpec(experts=384, hidden=5120, intermediate=1152, topk=6)
+    assert bvt_launch_spec(base, None) is base
+    assert bvt_launch_spec(base, P8LaunchConfig()) is base
+    with pytest.raises(TypeError, match="BVT config"):
+        bvt_launch_spec(base, {"arm": "ws_fp16"})
+    with pytest.raises(TypeError, match="BVT config"):
+        bvt_launch_spec(base, "ws_fp16")
+    tuned = bvt_launch_spec(base, BvtLaunchConfig(arm="ws_fp16", use_noalloc=True))
     assert tuned.arm == "ws_fp16"
     assert tuned.route_out_fp16 is True
     assert tuned.use_noalloc is True
-    tuned_m16 = bvt33_launch_spec(
-        base, Bvt33LaunchConfig(arm="m16_4w", m16_w2_schedule="4c96r")
+    tuned_m16 = bvt_launch_spec(
+        base, BvtLaunchConfig(arm="m16_4w", m16_w2_schedule="4c96r")
     )
     assert tuned_m16.m16_w2_ctas_per_sm == 4
     assert tuned_m16.m16_w2_max_regs == 96
 
 
-def _make_synthetic_bvt33_runtime(
+def _make_synthetic_bvt_runtime(
     device: torch.device,
     *,
     E: int = 32,
@@ -201,8 +199,8 @@ def _make_synthetic_bvt33_runtime(
     K: int = 6,
     **kwargs,
 ):
-    from b12x.moe._shared.p8.bvt33.lut import build_canonical_pair8k_u16
-    from b12x.moe._shared.p8.bvt33.runtime import Bvt33Pair8kNativeTPMoE
+    from b12x.moe._shared.p8.bvt.lut import build_canonical_pair8k_u16
+    from b12x.moe._shared.p8.bvt.runtime import BvtNativeTPMoE
 
     torch.manual_seed(123)
     r_pool = torch.tensor([1, 3, 5, 6, 7], dtype=torch.int32)
@@ -239,7 +237,7 @@ def _make_synthetic_bvt33_runtime(
         ),
     }
     meta = {"num_experts": str(E), "apply_h128_in": "1", "apply_h128_mid": "1"}
-    return Bvt33Pair8kNativeTPMoE(
+    return BvtNativeTPMoE(
         tensors,
         meta,
         layer=0,
@@ -258,7 +256,7 @@ def _make_synthetic_bvt33_runtime(
     reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA GPU",
 )
 @pytest.mark.parametrize("sm_limit", [None, 40])
-def test_bvt33_wsfc2_swizzle_and_arms_parity_cuda(sm_limit: int | None) -> None:
+def test_bvt_wsfc2_swizzle_and_arms_parity_cuda(sm_limit: int | None) -> None:
     """Verify bit-exact WsFc2 epilogue swizzle and cross-arm parity across 40 & 48 SMs."""
     ctx = limit_active_sm_count(sm_limit) if sm_limit is not None else None
     if ctx is not None:
@@ -266,7 +264,7 @@ def test_bvt33_wsfc2_swizzle_and_arms_parity_cuda(sm_limit: int | None) -> None:
     try:
         dev = torch.device("cuda:0")
         E, H, I, K = 32, 1024, 512, 6
-        rt = _make_synthetic_bvt33_runtime(dev, E=E, H=H, I=I, K=K)
+        rt = _make_synthetic_bvt_runtime(dev, E=E, H=H, I=I, K=K)
 
         M = 2048
         torch.manual_seed(7)
@@ -278,10 +276,10 @@ def test_bvt33_wsfc2_swizzle_and_arms_parity_cuda(sm_limit: int | None) -> None:
         wts = torch.rand((M, K), dtype=torch.float32, device=dev)
         wts = wts / wts.sum(dim=-1, keepdim=True)
 
-        cfg_m16 = Bvt33LaunchConfig(arm="m16_4w", m16_w2_schedule="4c96r")
-        cfg_ws_fp16 = Bvt33LaunchConfig(arm="ws_fp16", use_noalloc=False)
-        cfg_ws_fp16_na = Bvt33LaunchConfig(arm="ws_fp16", use_noalloc=True)
-        cfg_ws_f32 = Bvt33LaunchConfig(arm="ws_f32", use_noalloc=False)
+        cfg_m16 = BvtLaunchConfig(arm="m16_4w", m16_w2_schedule="4c96r")
+        cfg_ws_fp16 = BvtLaunchConfig(arm="ws_fp16", use_noalloc=False)
+        cfg_ws_fp16_na = BvtLaunchConfig(arm="ws_fp16", use_noalloc=True)
+        cfg_ws_f32 = BvtLaunchConfig(arm="ws_f32", use_noalloc=False)
 
         max_nb = max(
             rt.scratch_specs(dev, M, config=c)[0].nbytes
@@ -289,7 +287,7 @@ def test_bvt33_wsfc2_swizzle_and_arms_parity_cuda(sm_limit: int | None) -> None:
         )
         scratch = torch.empty((max_nb,), dtype=torch.uint8, device=dev)
 
-        def run_poisoned(cfg: Bvt33LaunchConfig) -> torch.Tensor:
+        def run_poisoned(cfg: BvtLaunchConfig) -> torch.Tensor:
             scratch.view(torch.uint16).fill_(0x7FFF)
             out = torch.empty((M, H), dtype=torch.bfloat16, device=dev)
             rt(x, wts, ids, out, scratch=scratch, config=cfg)
@@ -311,7 +309,14 @@ def test_bvt33_wsfc2_swizzle_and_arms_parity_cuda(sm_limit: int | None) -> None:
             (out_ws_f32.float() - out_ws_fp16.float()).norm()
             / out_ws_fp16.float().norm().clamp(min=1e-6)
         )
-        assert rel_l2 < 2e-3, f"ws_f32 vs ws_fp16 rel_l2 too high: {rel_l2}"
+        cos = float(
+            torch.nn.functional.cosine_similarity(
+                out_ws_f32.float().flatten(), out_ws_fp16.float().flatten(), dim=0
+            )
+        )
+        assert rel_l2 < 6e-3 and cos > 0.9999, (
+            f"ws_f32 direct BF16 atomic vs ws_fp16 mismatch: rel_l2={rel_l2} cos={cos}"
+        )
     finally:
         if ctx is not None:
             ctx.__exit__(None, None, None)
@@ -321,11 +326,11 @@ def test_bvt33_wsfc2_swizzle_and_arms_parity_cuda(sm_limit: int | None) -> None:
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA GPU",
 )
-def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
-    """Exercise PreparationSession live tuning race on BVT33 across decode and prefill."""
+def test_bvt_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
+    """Exercise PreparationSession live tuning race on BVT across decode and prefill."""
     dev = torch.device("cuda:0")
     E, H, I, K = 32, 1024, 512, 6
-    rt = _make_synthetic_bvt33_runtime(dev, E=E, H=H, I=I, K=K)
+    rt = _make_synthetic_bvt_runtime(dev, E=E, H=H, I=I, K=K)
     experts = prepare_trellismx_bvt32_experts(
         rt,
         metadata={"num_experts": E, "hidden_size": H, "intermediate_size": I},
@@ -339,7 +344,7 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
                 max_tokens=M, top_k=K, route_num_experts=0, warmup_token_counts=()
             ),
         )
-        assert plan.contract is BVT33_TUNING
+        assert plan.contract is BVT_TUNING
         torch.manual_seed(M)
         x = torch.randn((M, H), dtype=torch.bfloat16, device=dev) * 0.2
         ids = torch.randint(0, E, (M, K), dtype=torch.int32, device=dev)
@@ -366,14 +371,14 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
                 benchmark_producers=(),
             )
 
-        cache_dir = tmp_path / f"bvt33_race_{M}"
+        cache_dir = tmp_path / f"bvt_race_{M}"
         with PreparationSession(
             device=dev, autotune=True, compile_workers=0, cache_dir=cache_dir
         ) as session:
             result = session.prepare(
                 (
                     plan.request(
-                        name=f"bvt33-race-{M}",
+                        name=f"bvt-race-{M}",
                         prepare_call=make_call,
                         benchmark_call=make_call,
                     ),
@@ -381,12 +386,12 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
             )
             assert result.cache_hits == 0
             assert result.benchmarked_candidates >= 4
-            assert isinstance(plan.selection.config, Bvt33LaunchConfig)
+            assert isinstance(plan.selection.config, BvtLaunchConfig)
 
             (record,) = [
                 item
                 for item in load_ledger_records(cache_dir)
-                if item["request"] == f"bvt33-race-{M}"
+                if item["request"] == f"bvt-race-{M}"
             ]
             assert record["rejected"] == []
             assert record["coverage"]["measured_count"] == result.benchmarked_candidates
@@ -410,7 +415,7 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
             torch.cuda.synchronize()
             assert torch.isfinite(win_out).all()
 
-            ref_nb = rt.scratch_specs(dev, M, config=Bvt33LaunchConfig(arm="m16_4w"))[
+            ref_nb = rt.scratch_specs(dev, M, config=BvtLaunchConfig(arm="m16_4w"))[
                 0
             ].nbytes
             ref_scratch = torch.empty((ref_nb,), dtype=torch.uint8, device=dev)
@@ -421,7 +426,7 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
                 ids,
                 ref,
                 scratch=ref_scratch,
-                config=Bvt33LaunchConfig(arm="m16_4w"),
+                config=BvtLaunchConfig(arm="m16_4w"),
             )
             torch.cuda.synchronize()
             rel_l2 = float(
@@ -443,13 +448,22 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
                 assert rel_l2 < 1e-2, (
                     f"M={M} winner={plan.selection.config} rel_l2={rel_l2}"
                 )
+            elif win_arm == "ws_f32":
+                cos = float(
+                    torch.nn.functional.cosine_similarity(
+                        win_out.float().flatten(), ref.float().flatten(), dim=0
+                    )
+                )
+                assert rel_l2 < 6e-3 and cos > 0.9999, (
+                    f"M={M} winner={plan.selection.config} rel_l2={rel_l2} cos={cos}"
+                )
             else:
                 assert rel_l2 < 2e-3, (
                     f"M={M} winner={plan.selection.config} rel_l2={rel_l2}"
                 )
 
 
-def test_bvt33_tuning_default_in_choices_across_topk_and_efforts() -> None:
+def test_bvt_tuning_default_in_choices_across_topk_and_efforts() -> None:
     for dev in (None, _SM121_40, _SM121_48, _SM120_170, _SM120_188):
         for top_k in (1, 2, 4, 6, 8, 16, 20, 32, 64):
             for deterministic_prefill in (False, True):
@@ -481,9 +495,9 @@ def test_bvt33_tuning_default_in_choices_across_topk_and_efforts() -> None:
                             top_k=top_k,
                             deterministic_prefill=deterministic_prefill,
                         )
-                        default_cfg = BVT33_TUNING.default_config(q, dev)
-                        BVT33_TUNING.validate_config(q, default_cfg, dev)
-                        choices = [cfg for _, cfg in BVT33_TUNING.choices(q, dev)]
+                        default_cfg = BVT_TUNING.default_config(q, dev)
+                        BVT_TUNING.validate_config(q, default_cfg, dev)
+                        choices = [cfg for _, cfg in BVT_TUNING.choices(q, dev)]
                         assert default_cfg in choices, (
                             dev,
                             top_k,
@@ -497,9 +511,9 @@ def test_bvt33_tuning_default_in_choices_across_topk_and_efforts() -> None:
                             assert all(c.arm != "ws_f32" for c in choices)
 
 
-def test_bvt33_query_distinguishes_all_compile_and_dispatch_spec_fields() -> None:
+def test_bvt_query_distinguishes_all_compile_and_dispatch_spec_fields() -> None:
     base = _query(2048)
-    base_enc = BVT33_TUNING.encode_query(base)
+    base_enc = BVT_TUNING.encode_query(base)
     for field_name, alt_value in (
         ("dec_w1_pre_expand_x", True),
         ("regime0_max_r", 32),
@@ -515,26 +529,26 @@ def test_bvt33_query_distinguishes_all_compile_and_dispatch_spec_fields() -> Non
         ("gated", False),
         ("clamp_scale", 0.0),
     ):
-        alt = Bvt33Query(**{**base_enc, field_name: alt_value})
-        assert BVT33_TUNING.encode_query(alt) != base_enc
+        alt = BvtQuery(**{**base_enc, field_name: alt_value})
+        assert BVT_TUNING.encode_query(alt) != base_enc
 
     # Verify hyb_n32k64 defaults: use_noalloc=True and m16_w1_4w_min_m=48 (valid & in DEFAULT choices)
     q_hyb = _query(32, tile_layout="hyb_n32k64", sign_xor_mode="hash_msb_d2")
     assert q_hyb.m16_w1_4w_min_m == 48
     for dev in (_SM121_48, _SM120_188):
-        cfg_hyb = BVT33_TUNING.default_config(q_hyb, dev)
+        cfg_hyb = BVT_TUNING.default_config(q_hyb, dev)
         assert cfg_hyb.use_noalloc is True
         assert cfg_hyb.arm == "m16_8w"
-        hyb_choices = [cfg for _, cfg in BVT33_TUNING.choices(q_hyb, dev)]
+        hyb_choices = [cfg for _, cfg in BVT_TUNING.choices(q_hyb, dev)]
         assert cfg_hyb in hyb_choices
 
 
-def test_bvt33_compile_programs_gates_need_prefill_without_cross_spec_bleed(
+def test_bvt_compile_programs_gates_need_prefill_without_cross_spec_bleed(
     monkeypatch,
 ) -> None:
     from types import SimpleNamespace
 
-    from b12x.moe._shared.p8.bvt33 import runtime as bvt33_rt
+    from b12x.moe._shared.p8.bvt import runtime as bvt_rt
 
     recorded: list[tuple[str, bool]] = []
 
@@ -543,22 +557,20 @@ def test_bvt33_compile_programs_gates_need_prefill_without_cross_spec_bleed(
         recorded.append(("bundle", bool(need_prefill)))
         return SimpleNamespace(ws_fc1=(object() if need_prefill else None))
 
-    monkeypatch.setattr(bvt33_rt, "_compile_bvt33_bundle", fake_compile_bundle)
+    monkeypatch.setattr(bvt_rt, "_compile_bvt_bundle", fake_compile_bundle)
 
-    base = bvt33_rt.Bvt33ProgramSpec(
-        experts=384, hidden=5120, intermediate=1152, topk=6
-    )
+    base = bvt_rt.BvtProgramSpec(experts=384, hidden=5120, intermediate=1152, topk=6)
     # Explicit Regime-1 arm at M=2048 must NOT compile Regime-2 prefill kernels.
-    bvt33_rt.compile_bvt33_programs(
-        bvt33_launch_spec(base, Bvt33LaunchConfig(arm="m16_4w")), 2048
+    bvt_rt.compile_bvt_programs(
+        bvt_launch_spec(base, BvtLaunchConfig(arm="m16_4w")), 2048
     )
     assert recorded[-1] == ("bundle", False)
     # arm="auto" at M=2048 MUST still compile Regime-2 prefill kernels.
-    bvt33_rt.compile_bvt33_programs(base, 2048)
+    bvt_rt.compile_bvt_programs(base, 2048)
     assert recorded[-1] == ("bundle", True)
 
     # _require_programs must not bleed a prior prefill compile into a later decode-only miss.
-    rt = object.__new__(bvt33_rt.Bvt33Pair8kNativeTPMoE)
+    rt = object.__new__(bvt_rt.BvtNativeTPMoE)
     rt.experts = 384
     rt.hidden = 5120
     rt.intermediate = 1152
@@ -588,20 +600,20 @@ def test_bvt33_compile_programs_gates_need_prefill_without_cross_spec_bleed(
     rt._compiled_by_spec = {}
 
     rt._require_programs(
-        4096, spec=bvt33_launch_spec(base, Bvt33LaunchConfig(arm="ws_fp16"))
+        4096, spec=bvt_launch_spec(base, BvtLaunchConfig(arm="ws_fp16"))
     )
     assert recorded[-1] == ("bundle", True)
     rt._require_programs(
         16,
-        spec=bvt33_launch_spec(base, Bvt33LaunchConfig(arm="dec_n8", use_noalloc=True)),
+        spec=bvt_launch_spec(base, BvtLaunchConfig(arm="dec_n8", use_noalloc=True)),
     )
     assert recorded[-1] == ("bundle", False)
 
 
-def test_bvt33_tuning_query_validation_bounds(monkeypatch) -> None:
-    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt
+def test_bvt_tuning_query_validation_bounds(monkeypatch) -> None:
+    import b12x.moe._shared.p8.bvt.runtime as bvt_rt
 
-    # Valid boundary thresholds matching Bvt33Pair8kNativeTPMoE runtime semantics.
+    # Valid boundary thresholds matching BvtNativeTPMoE runtime semantics.
     for kwargs in (
         {"regime0_max_r": 0},
         {"regime0_max_r": 128},
@@ -609,7 +621,7 @@ def test_bvt33_tuning_query_validation_bounds(monkeypatch) -> None:
         {"m16_w1_4w_min_m": 0},
         {"regime0_max_r": 0, "regime1_max_m": 128, "m16_w1_4w_min_m": 0},
     ):
-        BVT33_TUNING.validate_query(_query(16, **kwargs), _SM121_48)
+        BVT_TUNING.validate_query(_query(16, **kwargs), _SM121_48)
 
     # Out-of-range thresholds are rejected with clear messages.
     for match, kwargs in (
@@ -620,151 +632,151 @@ def test_bvt33_tuning_query_validation_bounds(monkeypatch) -> None:
         ("m16_w1_4w_min_m", {"m16_w1_4w_min_m": -1}),
     ):
         with pytest.raises(ValueError, match=match):
-            BVT33_TUNING.validate_query(_query(16, **kwargs), _SM121_48)
+            BVT_TUNING.validate_query(_query(16, **kwargs), _SM121_48)
 
     # Runtime constructor accepts the same inclusive lower boundaries and rejects < 128.
-    monkeypatch.setattr(bvt33_rt, "get_visible_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(bvt_rt, "get_visible_sm_count", lambda _dev: 48)
     cpu = torch.device("cpu")
-    rt_edge = _make_synthetic_bvt33_runtime(
+    rt_edge = _make_synthetic_bvt_runtime(
         cpu, regime0_max_r=0, regime1_max_m=128, m16_w1_4w_min_m=0
     )
     assert rt_edge.regime0_max_r == 0
     assert rt_edge.regime1_max_m == 128
     assert rt_edge.m16_w1_4w_min_m == 0
     with pytest.raises(ValueError, match="regime1_max_m"):
-        _make_synthetic_bvt33_runtime(cpu, regime1_max_m=127)
+        _make_synthetic_bvt_runtime(cpu, regime1_max_m=127)
 
 
-def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> None:
+def test_bvt_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> None:
     import contextlib
-    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt
-    from b12x.moe._shared.p8.bvt33.runtime import Bvt33CompiledPrograms
+    import b12x.moe._shared.p8.bvt.runtime as bvt_rt
+    from b12x.moe._shared.p8.bvt.runtime import BvtCompiledPrograms
 
     # Reproduced compact SM121 R=36 (M=6, K=6) case: runtime launches dec_w1_n16, not m16_8w.
     q6 = _query(6, top_k=6)
     for dev in (_SM121_40, _SM121_48):
-        assert _bvt33_equivalence_key(
-            q6, dev, Bvt33LaunchConfig(arm="auto")
-        ) == _bvt33_equivalence_key(q6, dev, Bvt33LaunchConfig(arm="dec_n16"))
-        assert _bvt33_equivalence_key(
-            q6, dev, Bvt33LaunchConfig(arm="auto")
-        ) != _bvt33_equivalence_key(q6, dev, Bvt33LaunchConfig(arm="m16_8w"))
-        assert _bvt33_equivalence_key(
-            q6, dev, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="4c96r")
-        ) == _bvt33_equivalence_key(q6, dev, Bvt33LaunchConfig(arm="dec_n16"))
+        assert _bvt_equivalence_key(
+            q6, dev, BvtLaunchConfig(arm="auto")
+        ) == _bvt_equivalence_key(q6, dev, BvtLaunchConfig(arm="dec_n16"))
+        assert _bvt_equivalence_key(
+            q6, dev, BvtLaunchConfig(arm="auto")
+        ) != _bvt_equivalence_key(q6, dev, BvtLaunchConfig(arm="m16_8w"))
+        assert _bvt_equivalence_key(
+            q6, dev, BvtLaunchConfig(arm="auto", m16_w2_schedule="4c96r")
+        ) == _bvt_equivalence_key(q6, dev, BvtLaunchConfig(arm="dec_n16"))
 
     # Dispatch-affecting query fields control arm='auto' equivalence.
     q6_r32 = _query(6, top_k=6, regime0_max_r=32)
-    assert _bvt33_equivalence_key(
-        q6_r32, _SM121_48, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="4c96r")
-    ) == _bvt33_equivalence_key(
-        q6_r32, _SM121_48, Bvt33LaunchConfig(arm="m16_8w", m16_w2_schedule="4c96r")
+    assert _bvt_equivalence_key(
+        q6_r32, _SM121_48, BvtLaunchConfig(arm="auto", m16_w2_schedule="4c96r")
+    ) == _bvt_equivalence_key(
+        q6_r32, _SM121_48, BvtLaunchConfig(arm="m16_8w", m16_w2_schedule="4c96r")
     )
-    assert _bvt33_equivalence_key(
+    assert _bvt_equivalence_key(
         _query(6, top_k=6, regime0_max_r=0, m16_w1_4w_min_m=0),
         _SM121_48,
-        Bvt33LaunchConfig(arm="auto"),
-    ) == _bvt33_equivalence_key(
+        BvtLaunchConfig(arm="auto"),
+    ) == _bvt_equivalence_key(
         _query(6, top_k=6, regime0_max_r=0, m16_w1_4w_min_m=0),
         _SM121_48,
-        Bvt33LaunchConfig(arm="m16_4w"),
+        BvtLaunchConfig(arm="m16_4w"),
     )
-    assert _bvt33_equivalence_key(
+    assert _bvt_equivalence_key(
         _query(20, top_k=6, regime0_max_r=128),
         _SM121_48,
-        Bvt33LaunchConfig(arm="auto"),
-    ) == _bvt33_equivalence_key(
+        BvtLaunchConfig(arm="auto"),
+    ) == _bvt_equivalence_key(
         _query(20, top_k=6, regime0_max_r=128),
         _SM121_48,
-        Bvt33LaunchConfig(arm="dec_n16"),
+        BvtLaunchConfig(arm="dec_n16"),
     )
-    assert _bvt33_equivalence_key(
+    assert _bvt_equivalence_key(
         _query(600, top_k=6, regime1_max_m=512, route_out_fp16=True),
         _SM120_188,
-        Bvt33LaunchConfig(arm="auto"),
-    ) == _bvt33_equivalence_key(
+        BvtLaunchConfig(arm="auto"),
+    ) == _bvt_equivalence_key(
         _query(600, top_k=6, regime1_max_m=512, route_out_fp16=True),
         _SM120_188,
-        Bvt33LaunchConfig(arm="ws_fp16"),
+        BvtLaunchConfig(arm="ws_fp16"),
     )
-    assert _bvt33_equivalence_key(
+    assert _bvt_equivalence_key(
         _query(600, top_k=6, regime1_max_m=512, route_out_fp16=False),
         _SM121_48,
-        Bvt33LaunchConfig(arm="auto"),
-    ) == _bvt33_equivalence_key(
+        BvtLaunchConfig(arm="auto"),
+    ) == _bvt_equivalence_key(
         _query(600, top_k=6, regime1_max_m=512, route_out_fp16=False),
         _SM121_48,
-        Bvt33LaunchConfig(arm="ws_f32"),
+        BvtLaunchConfig(arm="ws_f32"),
     )
-    assert _bvt33_equivalence_key(
+    assert _bvt_equivalence_key(
         _query(2048, top_k=6, deterministic_prefill=True, route_out_fp16=False),
         _SM120_188,
-        Bvt33LaunchConfig(arm="auto"),
-    ) == _bvt33_equivalence_key(
+        BvtLaunchConfig(arm="auto"),
+    ) == _bvt_equivalence_key(
         _query(2048, top_k=6, deterministic_prefill=True, route_out_fp16=False),
         _SM120_188,
-        Bvt33LaunchConfig(arm="m16_4w"),
+        BvtLaunchConfig(arm="m16_4w"),
     )
-    assert _bvt33_equivalence_key(
+    assert _bvt_equivalence_key(
         _query(2048, top_k=6, deterministic_prefill=True, route_out_fp16=True),
         _SM121_48,
-        Bvt33LaunchConfig(arm="auto"),
-    ) == _bvt33_equivalence_key(
+        BvtLaunchConfig(arm="auto"),
+    ) == _bvt_equivalence_key(
         _query(2048, top_k=6, deterministic_prefill=True, route_out_fp16=True),
         _SM121_48,
-        Bvt33LaunchConfig(arm="ws_fp16"),
+        BvtLaunchConfig(arm="ws_fp16"),
     )
 
     # Mixed-chunk executions stay distinct from uniform single-arm configs.
     q_mix_ws_dec = _query(8196, top_k=6, route_out_fp16=True)
-    ek_ws_dec = _bvt33_equivalence_key(
-        q_mix_ws_dec, _SM121_48, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="4c96r")
+    ek_ws_dec = _bvt_equivalence_key(
+        q_mix_ws_dec, _SM121_48, BvtLaunchConfig(arm="auto", m16_w2_schedule="4c96r")
     )
     assert ek_ws_dec["arm"] == "auto"
     assert ek_ws_dec["m16_w2_schedule"] == "6c80r"
-    assert ek_ws_dec != _bvt33_equivalence_key(
-        q_mix_ws_dec, _SM121_48, Bvt33LaunchConfig(arm="ws_fp16")
+    assert ek_ws_dec != _bvt_equivalence_key(
+        q_mix_ws_dec, _SM121_48, BvtLaunchConfig(arm="ws_fp16")
     )
 
     q_mix_ws_m16 = _query(8224, top_k=6, route_out_fp16=True)
-    ek_ws_m16_4c = _bvt33_equivalence_key(
-        q_mix_ws_m16, _SM121_48, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="4c96r")
+    ek_ws_m16_4c = _bvt_equivalence_key(
+        q_mix_ws_m16, _SM121_48, BvtLaunchConfig(arm="auto", m16_w2_schedule="4c96r")
     )
-    ek_ws_m16_6c = _bvt33_equivalence_key(
-        q_mix_ws_m16, _SM121_48, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="6c80r")
+    ek_ws_m16_6c = _bvt_equivalence_key(
+        q_mix_ws_m16, _SM121_48, BvtLaunchConfig(arm="auto", m16_w2_schedule="6c80r")
     )
     assert ek_ws_m16_4c["arm"] == "auto"
     assert ek_ws_m16_4c["m16_w2_schedule"] == "4c96r"
     assert ek_ws_m16_4c != ek_ws_m16_6c
 
     q_mix_det = _query(1028, top_k=6, deterministic_prefill=True, route_out_fp16=False)
-    ek_det_4c = _bvt33_equivalence_key(
-        q_mix_det, _SM121_48, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="4c96r")
+    ek_det_4c = _bvt_equivalence_key(
+        q_mix_det, _SM121_48, BvtLaunchConfig(arm="auto", m16_w2_schedule="4c96r")
     )
-    ek_det_6c = _bvt33_equivalence_key(
-        q_mix_det, _SM121_48, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="6c80r")
+    ek_det_6c = _bvt_equivalence_key(
+        q_mix_det, _SM121_48, BvtLaunchConfig(arm="auto", m16_w2_schedule="6c80r")
     )
     assert ek_det_4c["arm"] == "auto"
     assert ek_det_4c["m16_w2_schedule"] == "4c96r"
     assert ek_det_4c != ek_det_6c
-    assert ek_det_6c != _bvt33_equivalence_key(
-        q_mix_det, _SM121_48, Bvt33LaunchConfig(arm="m16_4w")
+    assert ek_det_6c != _bvt_equivalence_key(
+        q_mix_det, _SM121_48, BvtLaunchConfig(arm="m16_4w")
     )
 
     # Uniform multi-chunk executions still resolve to their concrete arm.
     assert (
-        _bvt33_equivalence_key(
+        _bvt_equivalence_key(
             _query(16384, top_k=6, route_out_fp16=True),
             _SM121_48,
-            Bvt33LaunchConfig(arm="auto"),
+            BvtLaunchConfig(arm="auto"),
         )["arm"]
         == "ws_fp16"
     )
     assert (
-        _bvt33_equivalence_key(
+        _bvt_equivalence_key(
             _query(10000, top_k=6, route_out_fp16=False),
             _SM120_188,
-            Bvt33LaunchConfig(arm="auto"),
+            BvtLaunchConfig(arm="auto"),
         )["arm"]
         == "ws_f32"
     )
@@ -778,18 +790,18 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
         route_out_fp16=False,
         regime1_max_m=1024,
     )
-    ek_ds41_3000 = _bvt33_equivalence_key(
-        q_ds41_3000, _SM120_188, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="4c96r")
+    ek_ds41_3000 = _bvt_equivalence_key(
+        q_ds41_3000, _SM120_188, BvtLaunchConfig(arm="auto", m16_w2_schedule="4c96r")
     )
     assert ek_ds41_3000["arm"] == "ws_f32"
     assert ek_ds41_3000["m16_w2_schedule"] == "6c80r"
-    assert ek_ds41_3000 == _bvt33_equivalence_key(
-        q_ds41_3000, _SM120_188, Bvt33LaunchConfig(arm="ws_f32")
+    assert ek_ds41_3000 == _bvt_equivalence_key(
+        q_ds41_3000, _SM120_188, BvtLaunchConfig(arm="ws_f32")
     )
 
-    q_small_3000 = Bvt33Query(
-        backend=BVT33_BACKEND,
-        package="b12x.bvt33",
+    q_small_3000 = BvtQuery(
+        backend=BVT_BACKEND,
+        package="b12x.bvt",
         options="default",
         num_experts=32,
         hidden_size=1024,
@@ -799,11 +811,11 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
         regime1_max_m=1024,
         route_out_fp16=False,
     )
-    ek_small_3000_4c = _bvt33_equivalence_key(
-        q_small_3000, _SM120_188, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="4c96r")
+    ek_small_3000_4c = _bvt_equivalence_key(
+        q_small_3000, _SM120_188, BvtLaunchConfig(arm="auto", m16_w2_schedule="4c96r")
     )
-    ek_small_3000_6c = _bvt33_equivalence_key(
-        q_small_3000, _SM120_188, Bvt33LaunchConfig(arm="auto", m16_w2_schedule="6c80r")
+    ek_small_3000_6c = _bvt_equivalence_key(
+        q_small_3000, _SM120_188, BvtLaunchConfig(arm="auto", m16_w2_schedule="6c80r")
     )
     assert ek_small_3000_4c["arm"] == "auto"
     assert ek_small_3000_4c["m16_w2_schedule"] == "4c96r"
@@ -811,22 +823,22 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
 
     # Unknown device stays conservative only when SM-count threshold affects dispatch.
     assert (
-        _bvt33_equivalence_key(_query(4, top_k=6), None, Bvt33LaunchConfig(arm="auto"))[
+        _bvt_equivalence_key(_query(4, top_k=6), None, BvtLaunchConfig(arm="auto"))[
             "arm"
         ]
         == "auto"
     )
     assert (
-        _bvt33_equivalence_key(_query(6, top_k=6), None, Bvt33LaunchConfig(arm="auto"))[
+        _bvt_equivalence_key(_query(6, top_k=6), None, BvtLaunchConfig(arm="auto"))[
             "arm"
         ]
         == "dec_n16"
     )
 
-    # Cross-check actual runtime __call__(..., arm="auto") launches against _bvt33_equivalence_key.
-    monkeypatch.setattr(bvt33_rt, "current_cuda_stream", lambda: 0)
-    monkeypatch.setattr(bvt33_rt, "_ptr", lambda t: t.data_ptr())
-    monkeypatch.setattr(bvt33_rt, "Int32", int)
+    # Cross-check actual runtime __call__(..., arm="auto") launches against _bvt_equivalence_key.
+    monkeypatch.setattr(bvt_rt, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(bvt_rt, "_ptr", lambda t: t.data_ptr())
+    monkeypatch.setattr(bvt_rt, "Int32", int)
     monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
     cpu = torch.device("cpu")
     cases = (
@@ -861,9 +873,9 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
     )
     for dev, M, K, rt_kwargs in cases:
         monkeypatch.setattr(
-            bvt33_rt, "get_visible_sm_count", lambda _dev, _s=dev.sm_count: _s
+            bvt_rt, "get_visible_sm_count", lambda _dev, _s=dev.sm_count: _s
         )
-        rt = _make_synthetic_bvt33_runtime(cpu, E=32, H=1024, I=512, K=K, **rt_kwargs)
+        rt = _make_synthetic_bvt_runtime(cpu, E=32, H=1024, I=512, K=K, **rt_kwargs)
         calls: dict[str, int] = {}
 
         def make_counter(name: str):
@@ -874,26 +886,26 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
 
             return _fn
 
-        progs = Bvt33CompiledPrograms(
+        progs = BvtCompiledPrograms(
             **{
                 fname: make_counter(fname)
-                for fname in Bvt33CompiledPrograms.__dataclass_fields__
+                for fname in BvtCompiledPrograms.__dataclass_fields__
             }
         )
         rt.install_compiled_programs(
-            progs, tokens=M, config=Bvt33LaunchConfig(arm="auto")
+            progs, tokens=M, config=BvtLaunchConfig(arm="auto")
         )
         x = torch.zeros((M, 1024), dtype=torch.bfloat16)
         ids = torch.zeros((M, K), dtype=torch.int32)
         wts = torch.full((M, K), 1.0 / K, dtype=torch.float32)
         out = torch.empty((M, 1024), dtype=torch.bfloat16)
-        nb = rt.scratch_specs(cpu, M, config=Bvt33LaunchConfig(arm="auto"))[0].nbytes
+        nb = rt.scratch_specs(cpu, M, config=BvtLaunchConfig(arm="auto"))[0].nbytes
         scratch = torch.empty((nb,), dtype=torch.uint8)
-        rt(x, wts, ids, out, scratch=scratch, config=Bvt33LaunchConfig(arm="auto"))
+        rt(x, wts, ids, out, scratch=scratch, config=BvtLaunchConfig(arm="auto"))
 
-        q = Bvt33Query(
-            backend=BVT33_BACKEND,
-            package="b12x.bvt33",
+        q = BvtQuery(
+            backend=BVT_BACKEND,
+            package="b12x.bvt",
             options="default",
             num_experts=32,
             hidden_size=1024,
@@ -907,9 +919,7 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
             route_out_fp16=rt.route_out_fp16,
             deterministic_prefill=rt.deterministic_prefill,
         )
-        expected_arm = _bvt33_equivalence_key(q, dev, Bvt33LaunchConfig(arm="auto"))[
-            "arm"
-        ]
+        expected_arm = _bvt_equivalence_key(q, dev, BvtLaunchConfig(arm="auto"))["arm"]
         if expected_arm == "dec_n8":
             assert calls["dec_w1_n8"] > 0 and calls["dec_w1_n16"] == 0
         elif expected_arm == "dec_n16":
@@ -919,9 +929,17 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
         elif expected_arm == "m16_4w":
             assert calls["m16_w1_4w"] > 0 and calls["m16_w1_8w"] == 0
         elif expected_arm == "ws_fp16":
-            assert calls["ws_fc2"] > 0 and calls["zero_f32"] == 0
+            assert (
+                calls["ws_fc2"] > 0
+                and calls["zero_f32"] == 0
+                and calls["zero_bf16"] == 0
+            )
         elif expected_arm == "ws_f32":
-            assert calls["ws_fc2"] > 0 and calls["zero_f32"] > 0
+            assert (
+                calls["ws_fc2"] > 0
+                and calls["zero_bf16"] > 0
+                and calls["zero_f32"] == 0
+            )
         elif expected_arm == "auto":
             # Mixed-chunk deterministic execution (1024 m16_4w + 4 dec_n8).
             assert calls["m16_w1_4w"] == 1 and calls["dec_w1_n8"] == 1
@@ -929,19 +947,19 @@ def test_bvt33_equivalence_key_matches_runtime_auto_dispatch(monkeypatch) -> Non
             raise AssertionError(f"unexpected arm {expected_arm!r} for {(dev, M, K)}")
 
 
-def test_bvt33_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> None:
+def test_bvt_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> None:
     import contextlib
-    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt
-    from b12x.moe._shared.p8.bvt33.runtime import Bvt33CompiledPrograms
+    import b12x.moe._shared.p8.bvt.runtime as bvt_rt
+    from b12x.moe._shared.p8.bvt.runtime import BvtCompiledPrograms
 
-    monkeypatch.setattr(bvt33_rt, "get_visible_sm_count", lambda _dev: 48)
-    monkeypatch.setattr(bvt33_rt, "current_cuda_stream", lambda: 0)
-    monkeypatch.setattr(bvt33_rt, "_ptr", lambda t: t.data_ptr())
-    monkeypatch.setattr(bvt33_rt, "Int32", int)
+    monkeypatch.setattr(bvt_rt, "get_visible_sm_count", lambda _dev: 48)
+    monkeypatch.setattr(bvt_rt, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(bvt_rt, "_ptr", lambda t: t.data_ptr())
+    monkeypatch.setattr(bvt_rt, "Int32", int)
     monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
     cpu = torch.device("cpu")
 
-    rt = _make_synthetic_bvt33_runtime(
+    rt = _make_synthetic_bvt_runtime(
         cpu,
         E=32,
         H=1024,
@@ -960,10 +978,10 @@ def test_bvt33_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> Non
 
         return _fn
 
-    progs = Bvt33CompiledPrograms(
+    progs = BvtCompiledPrograms(
         **{
             fname: make_counter(fname)
-            for fname in Bvt33CompiledPrograms.__dataclass_fields__
+            for fname in BvtCompiledPrograms.__dataclass_fields__
         }
     )
     M = 2048
@@ -972,7 +990,7 @@ def test_bvt33_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> Non
     wts = torch.full((M, 6), 1.0 / 6.0, dtype=torch.float32)
     out = torch.empty((M, 1024), dtype=torch.bfloat16)
 
-    cfg_f32 = Bvt33LaunchConfig(arm="ws_f32")
+    cfg_f32 = BvtLaunchConfig(arm="ws_f32")
     rt.install_compiled_programs(progs, tokens=M, config=cfg_f32)
     scratch_f32 = torch.empty(
         (rt.scratch_specs(cpu, M, config=cfg_f32)[0].nbytes,), dtype=torch.uint8
@@ -982,7 +1000,7 @@ def test_bvt33_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> Non
     assert calls["zero_f32"] == 0 and calls["ws_fc1"] == 0 and calls["ws_fc2"] == 0
 
     # arm="auto" remains deterministic via 2x1024 Regime-1 chunks without zero_f32.
-    cfg_auto = Bvt33LaunchConfig(arm="auto")
+    cfg_auto = BvtLaunchConfig(arm="auto")
     rt.install_compiled_programs(progs, tokens=M, config=cfg_auto)
     scratch_auto = torch.empty(
         (rt.scratch_specs(cpu, M, config=cfg_auto)[0].nbytes,), dtype=torch.uint8
@@ -997,10 +1015,10 @@ def test_bvt33_deterministic_prefill_ws_f32_fails_closed_cpu(monkeypatch) -> Non
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires FLARE_RUN_CUDA_TESTS=1 and CUDA GPU",
 )
-def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
+def test_bvt_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
     """Verify R=36 auto equiv, runtime boundary thresholds, and fail-closed deterministic ws_f32 on GPU."""
     dev = torch.device("cuda:0")
-    rt6 = _make_synthetic_bvt33_runtime(dev)
+    rt6 = _make_synthetic_bvt_runtime(dev)
     props = torch.cuda.get_device_properties(dev)
     dev_id = DeviceIdentity(
         vendor="nvidia",
@@ -1008,9 +1026,9 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
         sm_count=rt6.n_sms,
         product_name=props.name,
     )
-    q6 = Bvt33Query(
-        backend=BVT33_BACKEND,
-        package="b12x.bvt33",
+    q6 = BvtQuery(
+        backend=BVT_BACKEND,
+        package="b12x.bvt",
         options="default",
         num_experts=32,
         hidden_size=1024,
@@ -1024,14 +1042,14 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
         route_out_fp16=rt6.route_out_fp16,
         deterministic_prefill=rt6.deterministic_prefill,
     )
-    BVT33_TUNING.validate_query(q6, dev_id)
+    BVT_TUNING.validate_query(q6, dev_id)
     assert (
-        _bvt33_equivalence_key(q6, dev_id, Bvt33LaunchConfig(arm="auto"))["arm"]
+        _bvt_equivalence_key(q6, dev_id, BvtLaunchConfig(arm="auto"))["arm"]
         == "dec_n16"
     )
 
     progs_auto = rt6._require_programs(
-        6, spec=rt6.launch_spec(Bvt33LaunchConfig(arm="auto"))
+        6, spec=rt6.launch_spec(BvtLaunchConfig(arm="auto"))
     )
     calls = {"dec_w1_n16": 0, "dec_w1_n8": 0, "m16_w1_8w": 0}
     originals = {k: getattr(progs_auto, k) for k in calls}
@@ -1051,12 +1069,12 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
     wts6 = torch.full((6, 6), 1.0 / 6.0, dtype=torch.float32, device=dev)
     out6_auto = torch.empty((6, 1024), dtype=torch.bfloat16, device=dev)
     s6 = torch.empty(
-        (rt6.scratch_specs(dev, 6, config=Bvt33LaunchConfig(arm="auto"))[0].nbytes,),
+        (rt6.scratch_specs(dev, 6, config=BvtLaunchConfig(arm="auto"))[0].nbytes,),
         dtype=torch.uint8,
         device=dev,
     )
     try:
-        rt6(x6, wts6, ids6, out6_auto, scratch=s6, config=Bvt33LaunchConfig(arm="auto"))
+        rt6(x6, wts6, ids6, out6_auto, scratch=s6, config=BvtLaunchConfig(arm="auto"))
         torch.cuda.synchronize()
     finally:
         for k, fn in originals.items():
@@ -1064,17 +1082,17 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
     assert calls == {"dec_w1_n16": 1, "dec_w1_n8": 0, "m16_w1_8w": 0}
 
     out6_n16 = torch.empty_like(out6_auto)
-    rt6(x6, wts6, ids6, out6_n16, scratch=s6, config=Bvt33LaunchConfig(arm="dec_n16"))
+    rt6(x6, wts6, ids6, out6_n16, scratch=s6, config=BvtLaunchConfig(arm="dec_n16"))
     torch.cuda.synchronize()
     assert torch.equal(out6_auto, out6_n16)
 
     # Boundary query thresholds (regime0_max_r=0, regime1_max_m=128, m16_w1_4w_min_m=0) run cleanly.
-    rt_edge = _make_synthetic_bvt33_runtime(
+    rt_edge = _make_synthetic_bvt_runtime(
         dev, regime0_max_r=0, regime1_max_m=128, m16_w1_4w_min_m=0
     )
-    q_edge = Bvt33Query(
-        backend=BVT33_BACKEND,
-        package="b12x.bvt33",
+    q_edge = BvtQuery(
+        backend=BVT_BACKEND,
+        package="b12x.bvt",
         options="default",
         num_experts=32,
         hidden_size=1024,
@@ -1086,17 +1104,13 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
         m16_w1_4w_min_m=0,
         route_out_fp16=rt_edge.route_out_fp16,
     )
-    BVT33_TUNING.validate_query(q_edge, dev_id)
+    BVT_TUNING.validate_query(q_edge, dev_id)
     assert (
-        _bvt33_equivalence_key(q_edge, dev_id, Bvt33LaunchConfig(arm="auto"))["arm"]
+        _bvt_equivalence_key(q_edge, dev_id, BvtLaunchConfig(arm="auto"))["arm"]
         == "m16_4w"
     )
     s_edge = torch.empty(
-        (
-            rt_edge.scratch_specs(dev, 6, config=Bvt33LaunchConfig(arm="auto"))[
-                0
-            ].nbytes,
-        ),
+        (rt_edge.scratch_specs(dev, 6, config=BvtLaunchConfig(arm="auto"))[0].nbytes,),
         dtype=torch.uint8,
         device=dev,
     )
@@ -1108,7 +1122,7 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
         ids6,
         out_edge_auto,
         scratch=s_edge,
-        config=Bvt33LaunchConfig(arm="auto"),
+        config=BvtLaunchConfig(arm="auto"),
     )
     rt_edge(
         x6,
@@ -1116,22 +1130,22 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
         ids6,
         out_edge_m16,
         scratch=s_edge,
-        config=Bvt33LaunchConfig(arm="m16_4w"),
+        config=BvtLaunchConfig(arm="m16_4w"),
     )
     torch.cuda.synchronize()
     assert torch.equal(out_edge_auto, out_edge_m16)
 
     # Fail-closed deterministic_prefill=True + arm="ws_f32", while arm="auto" runs 2x1024 m16_4w.
-    rt_det = _make_synthetic_bvt33_runtime(
+    rt_det = _make_synthetic_bvt_runtime(
         dev, deterministic_prefill=True, route_out_fp16=False
     )
     M = 2048
     x = torch.randn((M, 1024), dtype=torch.bfloat16, device=dev) * 0.2
     ids = torch.randint(0, 32, (M, 6), dtype=torch.int32, device=dev)
     wts = torch.full((M, 6), 1.0 / 6.0, dtype=torch.float32, device=dev)
-    cfg_f32 = Bvt33LaunchConfig(arm="ws_f32")
-    cfg_auto = Bvt33LaunchConfig(arm="auto")
-    cfg_m16 = Bvt33LaunchConfig(arm="m16_4w")
+    cfg_f32 = BvtLaunchConfig(arm="ws_f32")
+    cfg_auto = BvtLaunchConfig(arm="auto")
+    cfg_m16 = BvtLaunchConfig(arm="m16_4w")
     scratch_f32 = torch.empty(
         (rt_det.scratch_specs(dev, M, config=cfg_f32)[0].nbytes,),
         dtype=torch.uint8,
@@ -1174,15 +1188,15 @@ def test_bvt33_auto_equiv_and_deterministic_ws_f32_fail_closed_cuda() -> None:
     assert torch.equal(out_auto, out_m16)
 
 
-def test_bvt33_tuning_imports_without_cutlass() -> None:
+def test_bvt_tuning_imports_without_cutlass() -> None:
     import subprocess
     import sys
 
     code = (
         "import sys; sys.modules['cutlass'] = None; "
-        "from b12x.moe._shared.p8.bvt33.tuning import BVT33_TUNING, Bvt33LaunchConfig; "
-        "assert BVT33_TUNING.component_id == 'moe.decode'; "
-        "assert Bvt33LaunchConfig().arm == 'auto'"
+        "from b12x.moe._shared.p8.bvt.tuning import BVT_TUNING, BvtLaunchConfig; "
+        "assert BVT_TUNING.component_id == 'moe.decode'; "
+        "assert BvtLaunchConfig().arm == 'auto'"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
