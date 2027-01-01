@@ -1188,3 +1188,114 @@ def test_bvt33_tuning_imports_without_cutlass() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=False
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_bvt33_sm121_hyb_n32k64_caps_regime0_max_r_at_24_in_lockstep(
+    monkeypatch,
+) -> None:
+    """SM121 hyb_n32k64 caps effective regime0_max_r <= 24 across tuning and runtime arm='auto'."""
+    import contextlib
+    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt
+    from b12x.moe._shared.p8.bvt33.runtime import Bvt33CompiledPrograms
+
+    for dev in (_SM121_40, _SM121_48):
+        # B=1 (R=6) and B=4 (R=24) stay on dec_n16.
+        for tokens in (1, 4):
+            q = _query(
+                tokens,
+                top_k=6,
+                tile_layout="hyb_n32k64",
+                sign_xor_mode="hash_msb_d2",
+            )
+            assert BVT33_TUNING.default_config(q, dev).arm == "dec_n16"
+            assert (
+                _bvt33_equivalence_key(q, dev, Bvt33LaunchConfig(arm="auto"))["arm"]
+                == "dec_n16"
+            )
+        # B=8 (R=48) switches to m16_8w on SM121 (eliminating the B=8 cliff).
+        q8 = _query(
+            8,
+            top_k=6,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="hash_msb_d2",
+        )
+        assert BVT33_TUNING.default_config(q8, dev).arm == "m16_8w"
+        assert (
+            _bvt33_equivalence_key(q8, dev, Bvt33LaunchConfig(arm="auto"))["arm"]
+            == "m16_8w"
+        )
+
+    # SM120 keeps regime0_max_r=48 (B=8 stays dec_n16), and unknown device stays conservative "auto".
+    q8_hyb = _query(
+        8,
+        top_k=6,
+        tile_layout="hyb_n32k64",
+        sign_xor_mode="hash_msb_d2",
+    )
+    assert BVT33_TUNING.default_config(q8_hyb, _SM120_188).arm == "dec_n16"
+    assert (
+        _bvt33_equivalence_key(q8_hyb, _SM120_188, Bvt33LaunchConfig(arm="auto"))["arm"]
+        == "dec_n16"
+    )
+    assert (
+        _bvt33_equivalence_key(q8_hyb, None, Bvt33LaunchConfig(arm="auto"))["arm"]
+        == "auto"
+    )
+
+    # Runtime _run_chunk(arm="auto") must match BVT33_TUNING in lockstep for B=4 vs B=8 on SM121 vs SM120.
+    monkeypatch.setattr(bvt33_rt, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(bvt33_rt, "_ptr", lambda t: t.data_ptr())
+    monkeypatch.setattr(bvt33_rt, "Int32", int)
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: contextlib.nullcontext())
+    cpu = torch.device("cpu")
+
+    for dev, tokens, expected_arm in (
+        (_SM121_48, 4, "dec_n16"),
+        (_SM121_48, 8, "m16_8w"),
+        (_SM120_188, 8, "dec_n16"),
+    ):
+        monkeypatch.setattr(
+            bvt33_rt, "get_visible_sm_count", lambda _dev, _s=dev.sm_count: _s
+        )
+        rt = _make_synthetic_bvt33_runtime(
+            cpu,
+            E=32,
+            H=1024,
+            I=512,
+            K=6,
+            tile_layout="hyb_n32k64",
+            sign_xor_mode="hash_msb_d2",
+        )
+        rt._device_cc = dev.compute_capability
+        calls: dict[str, int] = {}
+
+        def make_counter(name: str):
+            calls[name] = 0
+
+            def _fn(*_a, **_kw):
+                calls[name] += 1
+
+            return _fn
+
+        progs = Bvt33CompiledPrograms(
+            **{
+                fname: make_counter(fname)
+                for fname in Bvt33CompiledPrograms.__dataclass_fields__
+            }
+        )
+        rt.install_compiled_programs(
+            progs, tokens=tokens, config=Bvt33LaunchConfig(arm="auto")
+        )
+        x = torch.zeros((tokens, 1024), dtype=torch.bfloat16)
+        ids = torch.zeros((tokens, 6), dtype=torch.int32)
+        wts = torch.full((tokens, 6), 1.0 / 6.0, dtype=torch.float32)
+        out = torch.empty((tokens, 1024), dtype=torch.bfloat16)
+        nb = rt.scratch_specs(cpu, tokens, config=Bvt33LaunchConfig(arm="auto"))[
+            0
+        ].nbytes
+        scratch = torch.empty((nb,), dtype=torch.uint8)
+        rt(x, wts, ids, out, scratch=scratch, config=Bvt33LaunchConfig(arm="auto"))
+        if expected_arm == "dec_n16":
+            assert calls["dec_w1_n16"] > 0 and calls["m16_w1_8w"] == 0
+        else:
+            assert calls["m16_w1_8w"] > 0 and calls["dec_w1_n16"] == 0

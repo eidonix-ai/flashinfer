@@ -255,12 +255,25 @@ def bvt33_launch_spec(spec, config: object | None):
     )
 
 
+_BVT33_COMPACT_HYB_N32K64_REGIME0_MAX_R = 24
+
+
 def _is_compact_sm_device(device) -> bool:
     if device is None:
         return False
     cc = getattr(device, "compute_capability", None)
     sm_count = int(getattr(device, "sm_count", 0) or 0)
     return cc == (12, 1) or (0 < sm_count <= 64)
+
+
+def _effective_regime0_max_r(
+    regime0_max_r: int, *, tile_layout: str, compact_sm: bool
+) -> int:
+    """Cap Regime-0 direct-decode routes on compact/SM121 hyb_n32k64 to avoid the B=8 cliff."""
+    limit = int(regime0_max_r)
+    if compact_sm and tile_layout == "hyb_n32k64":
+        return min(limit, _BVT33_COMPACT_HYB_N32K64_REGIME0_MAX_R)
+    return limit
 
 
 def _bvt33_default_config(query: Bvt33Query, device) -> Bvt33LaunchConfig:
@@ -271,7 +284,12 @@ def _bvt33_default_config(query: Bvt33Query, device) -> Bvt33LaunchConfig:
     is_hyb_n32k64 = query.tile_layout == "hyb_n32k64"
     default_noalloc = bool(is_hyb_n32k64)
     m16_4w_min = int(query.m16_w1_4w_min_m)
-    if tokens <= _BVT33_DEC_RACE_MAX_TOKENS and routed <= (32 if compact else 48):
+    dec_max_r = (
+        _BVT33_COMPACT_HYB_N32K64_REGIME0_MAX_R
+        if (compact and is_hyb_n32k64)
+        else (32 if compact else 48)
+    )
+    if tokens <= _BVT33_DEC_RACE_MAX_TOKENS and routed <= dec_max_r:
         if query.tile_layout in ("hyb_4x32", "hyb_n32k64"):
             arm = "dec_n16"
         else:
@@ -436,7 +454,12 @@ def _bvt33_runtime_auto_arm_for_chunk(
     """Resolve the concrete arm that Bvt33Pair8kNativeTPMoE._run_chunk launches for arm=auto."""
     M = int(chunk_tokens)
     R = M * int(query.top_k)
-    if M <= 128 and R <= int(query.regime0_max_r):
+    eff_regime0_max_r = _effective_regime0_max_r(
+        int(query.regime0_max_r),
+        tile_layout=query.tile_layout,
+        compact_sm=compact_sm,
+    )
+    if M <= 128 and R <= eff_regime0_max_r:
         if query.tile_layout in ("hyb_4x32", "hyb_n32k64"):
             return "dec_n16"
         max_n8_r = 32 if compact_sm else 16
@@ -495,7 +518,9 @@ def _bvt33_runtime_auto_resolution(query: Bvt33Query, device) -> tuple[str, bool
             return compact_arms[0], uses_m16
         return "auto", uses_m16
     sm_count = int(getattr(device, "sm_count", 0) or 0)
-    compact_sm = (sm_count <= 64) if sm_count > 0 else _is_compact_sm_device(device)
+    compact_sm = getattr(device, "compute_capability", None) == (12, 1) or (
+        (sm_count <= 64) if sm_count > 0 else _is_compact_sm_device(device)
+    )
     arms = _bvt33_runtime_auto_arms_for_compact(query, compact_sm=compact_sm)
     uses_m16 = any(a in ("m16_8w", "m16_4w") for a in arms)
     return (arms[0] if len(arms) == 1 else "auto"), uses_m16

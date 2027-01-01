@@ -642,6 +642,11 @@ def validate_decode_geometry(
                 f"p8_input_mode='rp2' requires rp2_stride >= max_tokens ({mt}) "
                 f"to avoid plane overlap, got {rp2_stride}"
             )
+    elif p8_input_mode != "1plane":
+        raise ValueError(
+            f"p8_input_mode={p8_input_mode!r} is only supported for "
+            f"backend='trellismx_p8', got backend={backend!r}"
+        )
 
 
 def peek_decode_channel_sentinel_params(

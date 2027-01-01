@@ -147,6 +147,43 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         and not query.fp16_route_output
     ):
         raise ValueError("p8_input_mode='bvt32_h128' requires fp16_route_output=True")
+    if query.backend in ("bvt33", "bvt33_ffn"):
+        if str(query.tile_layout) != "hyb_n32k64":
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"tile_layout='hyb_n32k64', got {query.tile_layout!r}"
+            )
+        if str(query.sign_xor_mode) not in ("hash_msb_d2", "pair_msb_swap"):
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                "sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'), "
+                f"got {query.sign_xor_mode!r}"
+            )
+        if int(query.lut_entries) != 4096:
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"lut_entries=4096, got {query.lut_entries!r}"
+            )
+        ks_tuple = tuple(int(x) for x in query.rate_k_step)
+        if ks_tuple != (3, 4, 5, 6, 7, 8):
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"rate_k_step=(3, 4, 5, 6, 7, 8), got {ks_tuple!r}"
+            )
+        sb_tuple = tuple(int(x) for x in query.rate_s_bits)
+        if len(sb_tuple) != 6:
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt33'/'bvt33_ffn' requires "
+                f"6 rate_s_bits entries, got {list(sb_tuple)}"
+            )
+        for idx, (sb, ks) in enumerate(zip(sb_tuple, ks_tuple)):
+            if not (1 <= sb <= 15):
+                raise ValueError(f"rate_s_bits[{idx}]={sb} out of valid range [1, 15]")
+            if sb + ks > 18:
+                raise ValueError(
+                    f"rate_s_bits[{idx}]={sb} + k_step={ks} = {sb + ks} "
+                    "exceeds max L=18 window"
+                )
 
 
 def _validate_config(

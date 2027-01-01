@@ -360,28 +360,29 @@ class Bvt33CompiledPrograms:
             return stock
         resident = self._w1_residency.get(device)
         if resident is None:
-            if (
-                _occupancy_query_prohibited()
-                or compile_only_launches_enabled()
-                or torch.cuda.is_current_stream_capturing()
-            ):
-                return stock
-            counts = []
-            for program in (stock, reuse):
-                try:
-                    func = _resolve_cu_function(program)
-                except RuntimeError:
+            with torch.cuda.device(device):
+                if (
+                    _occupancy_query_prohibited()
+                    or compile_only_launches_enabled()
+                    or torch.cuda.is_current_stream_capturing()
+                ):
                     return stock
-                if func is None:
-                    return stock
-                # Both use 128 threads and only static shared memory.
-                status, count = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
-                    func, 128, 0
-                )
-                if status != cuda.CUresult.CUDA_SUCCESS or count <= 0:
-                    return stock
-                counts.append(int(count))
-            resident = self._w1_residency[device] = (counts[0], counts[1])
+                counts = []
+                for program in (stock, reuse):
+                    try:
+                        func = _resolve_cu_function(program)
+                    except RuntimeError:
+                        return stock
+                    if func is None:
+                        return stock
+                    # Both use 128 threads and only static shared memory.
+                    status, count = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
+                        func, 128, 0
+                    )
+                    if status != cuda.CUresult.CUDA_SUCCESS or count <= 0:
+                        return stock
+                    counts.append(int(count))
+                resident = self._w1_residency[device] = (counts[0], counts[1])
         stock_ctas, reuse_ctas = resident
         # Recompute waves for the current stream's effective SM count.
         stock_waves = math.ceil(blocks / (sms * stock_ctas))
@@ -1311,11 +1312,15 @@ class Bvt33Pair8kNativeTPMoE:
         self.deterministic_prefill = bool(deterministic_prefill)
         if self.device.type == "cuda":
             self.n_sms = int(get_visible_sm_count(self.device))
+            self._device_cc: tuple[int, int] | None = tuple(
+                int(v) for v in torch.cuda.get_device_capability(self.device)
+            )
         else:
             try:
                 self.n_sms = int(get_visible_sm_count(self.device))
             except Exception:
                 self.n_sms = 188
+            self._device_cc = None
         l2_bytes = (
             int(torch.cuda.get_device_properties(self.device).L2_cache_size)
             if self.device.type == "cuda"
@@ -1845,6 +1850,19 @@ class Bvt33Pair8kNativeTPMoE:
                 "Bvt33 arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
                 "disallowed when deterministic_prefill=True"
             )
+        if self.device.type == "cuda":
+            with torch.cuda.device(self.device):
+                eff_sms = effective_cooperative_sms(
+                    self.device, reserve_sms, stream=current_cuda_stream()
+                )
+        else:
+            eff_sms = max(1, int(self.n_sms) - int(reserve_sms))
+        compact_sm = (eff_sms <= 64) or (getattr(self, "_device_cc", None) == (12, 1))
+        eff_regime0_max_r = (
+            min(int(self.regime0_max_r), 24)
+            if (compact_sm and self.tile_layout == "hyb_n32k64")
+            else int(self.regime0_max_r)
+        )
         regime = int(force_regime)
         if regime < 0:
             if arm in ("dec_n8", "dec_n16"):
@@ -1853,7 +1871,7 @@ class Bvt33Pair8kNativeTPMoE:
                 regime = 1
             elif arm in ("ws_fp16", "ws_f32"):
                 regime = 2
-            elif M <= 128 and R <= self.regime0_max_r:
+            elif M <= 128 and R <= eff_regime0_max_r:
                 regime = 0
             elif M <= self.regime1_max_m or per_route_out:
                 regime = 1
@@ -1900,13 +1918,6 @@ class Bvt33Pair8kNativeTPMoE:
             stream = current_cuda_stream()
             if regime == 2 and not route_out_fp16:
                 _ensure_ws_f32_l2_limit(offs["d_accum_f32"][1], self.device, stream)
-            if self.device.type == "cuda":
-                eff_sms = effective_cooperative_sms(
-                    self.device, reserve_sms, stream=stream
-                )
-            else:
-                eff_sms = max(1, int(self.n_sms) - int(reserve_sms))
-            compact_sm = eff_sms <= 64
             p_pa = sptrs["packed_a"]
             p_sf = sptrs["scale_flat"]
             p_w1c, p_w1o, p_w1r, p_w1s, p_w2c, p_w2o, p_w2r, p_w2s, p_lut = (
