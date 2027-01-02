@@ -629,6 +629,27 @@ def test_bvt_query_distinguishes_all_compile_and_dispatch_spec_fields() -> None:
         "dec_n16",
     )
 
+    # Multi-chunk batches delegate to per-atom __call__, so remainder chunks must NOT be
+    # classified as dual-atom dec_n16 when rem * top_k > compact eff_regime0_max_r (24).
+    q_l2_rem_m16 = BvtQuery(
+        backend=BVT_BACKEND,
+        package="b12x.bvt",
+        options="default",
+        num_experts=64,
+        hidden_size=4096,
+        intermediate_size=1024,
+        top_k=8,
+        num_tokens=2052,  # 2048 + rem=4 (4*8=32 > 24 on SM121)
+        tile_layout="hyb_n32k64",
+        sign_xor_mode="hash_msb_d2",
+        num_atoms=2,
+        dual_atom_max_m=4,
+    )
+    assert _bvt_runtime_auto_arms_for_compact(q_l2_rem_m16, compact_sm=True) == (
+        "ws_f32",
+        "m16_4w",
+    )
+
     # Verify hyb_n32k64 defaults: use_noalloc=True and m16_w1_4w_min_m=48 (valid & in DEFAULT choices)
     q_hyb = _query(32, tile_layout="hyb_n32k64", sign_xor_mode="hash_msb_d2")
     assert q_hyb.m16_w1_4w_min_m == 48

@@ -496,11 +496,16 @@ def _validate_bvt_config(query, config, device) -> None:
 
 
 def _bvt_runtime_auto_arm_for_chunk(
-    query: BvtQuery, chunk_tokens: int, *, compact_sm: bool, route_out_fp16: bool
+    query: BvtQuery,
+    chunk_tokens: int,
+    *,
+    compact_sm: bool,
+    route_out_fp16: bool,
+    allow_dual_atom: bool = True,
 ) -> str:
     """Resolve the concrete arm that BvtNativeTPMoE._run_chunk launches for arm=auto."""
     M = int(chunk_tokens)
-    if _is_dual_atom_decode_eligible(query, M):
+    if allow_dual_atom and _is_dual_atom_decode_eligible(query, M):
         return "dec_n16"
     R = M * int(query.top_k)
     eff_regime0_max_r = _effective_regime0_max_r(
@@ -542,17 +547,29 @@ def _bvt_runtime_auto_arms_for_compact(
     if tokens <= chunk_tokens:
         return (
             _bvt_runtime_auto_arm_for_chunk(
-                query, tokens, compact_sm=compact_sm, route_out_fp16=route_out_fp16
+                query,
+                tokens,
+                compact_sm=compact_sm,
+                route_out_fp16=route_out_fp16,
+                allow_dual_atom=True,
             ),
         )
     full_arm = _bvt_runtime_auto_arm_for_chunk(
-        query, chunk_tokens, compact_sm=compact_sm, route_out_fp16=route_out_fp16
+        query,
+        chunk_tokens,
+        compact_sm=compact_sm,
+        route_out_fp16=route_out_fp16,
+        allow_dual_atom=False,
     )
     rem = tokens % chunk_tokens
     if rem == 0:
         return (full_arm,)
     rem_arm = _bvt_runtime_auto_arm_for_chunk(
-        query, rem, compact_sm=compact_sm, route_out_fp16=route_out_fp16
+        query,
+        rem,
+        compact_sm=compact_sm,
+        route_out_fp16=route_out_fp16,
+        allow_dual_atom=False,
     )
     return (full_arm,) if rem_arm == full_arm else (full_arm, rem_arm)
 

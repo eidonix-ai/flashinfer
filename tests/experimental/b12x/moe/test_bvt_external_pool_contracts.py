@@ -429,6 +429,7 @@ def test_bvt_dual_atom_kernel_geometry_validation():
         ({"topk": 0}, "topk"),
         ({"hidden": 64}, "hidden"),
         ({"hidden": 192}, "hidden"),
+        ({"hidden": 16512}, "hidden"),
         ({"inter": 32}, "inter"),
         ({"inter": 96}, "inter"),
     ):
@@ -501,6 +502,46 @@ def test_bvt_multi_atom_honors_config_arm_m0_and_zero_alloc_route_fallback(
         multi(x, wts, ids, out, scratch=scratch, config=cfg)
         assert len(events) == 2
         assert events[0].startswith("atom0:") and events[1].startswith("atom1:")
+
+    # Verify M * topk > 128 disables dual-atom in lockstep with _is_dual_atom_decode_eligible.
+    a0_k6, _ = _make_cpu_bvt_atom(
+        experts=16, hidden=512, inter_local=256, topk=6, external_stream_pool=True
+    )
+    a1_k6, _ = _make_cpu_bvt_atom(
+        experts=16, hidden=512, inter_local=256, topk=6, external_stream_pool=True
+    )
+    multi_k6 = BvtMultiAtomTPMoE([a0_k6, a1_k6], dual_atom_max_m=32)
+    assert multi_k6._can_use_dual_atom_kernel(21) is True  # 21 * 6 = 126 <= 128
+    assert multi_k6._can_use_dual_atom_kernel(22) is False  # 22 * 6 = 132 > 128
+    with pytest.raises(ValueError, match="M \\* topk <= 128"):
+        multi_k6(
+            torch.zeros((22, 512), dtype=torch.bfloat16),
+            torch.full((22, 6), 1.0 / 6.0, dtype=torch.float32),
+            torch.zeros((22, 6), dtype=torch.int32),
+            torch.empty((22, 512), dtype=torch.bfloat16),
+            scratch=torch.empty(
+                (multi_k6.scratch_specs(torch.device("cpu"), 22)[0].nbytes,),
+                dtype=torch.uint8,
+            ),
+            force_dual_atom=True,
+        )
+
+    # _launch_dual_atom must fail closed when topk_weights=None and per_route_out=False.
+    monkeypatch.setattr(
+        multi_k6, "_require_dual_program", lambda _spec: (object(), 1, ())
+    )
+    with pytest.raises(ValueError, match="topk_weights"):
+        multi_k6._launch_dual_atom(
+            x,
+            None,
+            torch.zeros((m, 6), dtype=torch.int32),
+            out,
+            scratch=torch.empty(
+                (multi_k6.scratch_specs(torch.device("cpu"), m)[0].nbytes,),
+                dtype=torch.uint8,
+            ),
+            per_route_out=False,
+        )
 
     # Fallback run_routed_fc1_fc2 writes directly into scratch without dynamic allocation.
     m_fb = 6

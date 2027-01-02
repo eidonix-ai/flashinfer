@@ -401,6 +401,74 @@ def test_bvt_dual_atom_kernel_parity_and_prefill():
         f"Zero-alloc run_routed_fc1_fc2 M=8 mismatch: cos={cos_r:.6f}"
     )
 
+    # Verify per_route_out=True with topk_weights=None and R=96 > 64 (past 256B d_meta tail)
+    # executes cleanly on exact-sized dual-atom scratch without OOB weight loads.
+    from b12x.moe._shared.p8.bvt.dual_atom_decode import (
+        _bvt_dual_atom_scratch_layout,
+    )
+
+    m16 = 16
+    multi16 = BvtMultiAtomTPMoE([a0, a1], dual_atom_max_m=m16)
+    offs16, exact_dual_nb = _bvt_dual_atom_scratch_layout(
+        experts, hidden, inter_local, topk, m16
+    )
+    scratch_exact = torch.empty((exact_dual_nb,), dtype=torch.uint8, device=dev)
+    ro_off16, ro_nb16 = offs16["route_output"]
+    route_buf16 = (
+        scratch_exact[ro_off16 : ro_off16 + ro_nb16]
+        .view(torch.float16)
+        .view(m16, topk, hidden)
+    )
+    g16 = torch.Generator(device=dev).manual_seed(5016)
+    x16 = (
+        torch.randn((m16, hidden), generator=g16, dtype=torch.bfloat16, device=dev)
+        * 0.5
+    )
+    ids16 = torch.stack(
+        [torch.randperm(experts, generator=g16, device=dev)[:topk] for _ in range(m16)]
+    ).to(torch.int32)
+    wts16 = torch.softmax(
+        torch.randn((m16, topk), generator=g16, dtype=torch.float32, device=dev), dim=-1
+    )
+    r16 = multi16._launch_dual_atom(
+        x16,
+        None,
+        ids16,
+        route_buf16,
+        scratch=scratch_exact,
+        prepacked_input=False,
+        per_route_out=True,
+    )
+    torch.cuda.synchronize(dev)
+    assert r16.shape == (m16, topk, hidden)
+    y16_from_routes = (r16.float() * wts16.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+    y16_dual_ref = multi16(
+        x16, wts16, ids16, scratch=scratch_exact, force_dual_atom=True
+    )
+    torch.cuda.synchronize(dev)
+    cos_dual_16 = float(
+        torch.nn.functional.cosine_similarity(
+            y16_from_routes.float().flatten(), y16_dual_ref.float().flatten(), dim=0
+        ).item()
+    )
+    assert cos_dual_16 >= 0.99998, (
+        f"Dual-atom per_route_out topk_weights=None R=96 vs dual-atom mismatch: "
+        f"cos={cos_dual_16:.6f}"
+    )
+    y16_ref = (
+        a0(x16, wts16, ids16, scratch=scratch_ref).float()
+        + a1(x16, wts16, ids16, scratch=scratch_ref).float()
+    ).to(torch.bfloat16)
+    cos_16 = float(
+        torch.nn.functional.cosine_similarity(
+            y16_from_routes.float().flatten(), y16_ref.float().flatten(), dim=0
+        ).item()
+    )
+    assert cos_16 >= 0.999, (
+        f"Dual-atom per_route_out topk_weights=None R=96 vs single-atom mismatch: "
+        f"cos={cos_16:.6f}"
+    )
+
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires SM120/SM121 GPU")
 def test_bvt_dual_atom_hit_miss_two_pass_and_early_exit():

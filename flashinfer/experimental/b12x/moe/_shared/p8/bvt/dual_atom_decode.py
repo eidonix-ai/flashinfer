@@ -27,11 +27,6 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Float32, Int32, Int64, T, Uint32, Uint64, dsl_user_op
 import torch
 
-from b12x._lib.compile_plan import (
-    DeferredCuTeKernel,
-    compile_only_launches_enabled,
-    planning,
-)
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import shared_ptr_to_u32
 from b12x._lib.intrinsics.sync import (
@@ -41,7 +36,6 @@ from b12x._lib.intrinsics.sync import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
-    cuda_device_context,
     current_cuda_stream,
     get_active_sm_count,
     require_min_compute_sms,
@@ -96,7 +90,7 @@ from b12x.moe._shared.p8.bvt.ops import (
     bvt_load_codebook_smem_v4_n,
 )
 
-BVT_DUAL_ATOM_COMPILE_VERSION = 1
+BVT_DUAL_ATOM_COMPILE_VERSION = 2
 BVT_DUAL_ATOM_MAX_TOKENS = 128
 # Self-resetting 2 KiB persistent sync buffer (128B cache-line padded slots):
 #   [0]     epoch (128 B)
@@ -350,9 +344,9 @@ class BvtDualAtomDecodeKernel:
             raise ValueError(
                 f"BvtDualAtomDecodeKernel requires topk >= 1, got {self.topk}"
             )
-        if self.hidden < 128 or self.hidden % 128 != 0:
+        if self.hidden < 128 or self.hidden > 16384 or self.hidden % 128 != 0:
             raise ValueError(
-                f"BvtDualAtomDecodeKernel requires hidden >= 128 and "
+                f"BvtDualAtomDecodeKernel requires 128 <= hidden <= 16384 and "
                 f"hidden % 128 == 0, got {self.hidden}"
             )
         if self.inter < 64 or self.inter % 64 != 0:
@@ -791,11 +785,13 @@ class BvtDualAtomDecodeKernel:
                                 s_x + Uint32(idx_v << Int32(4)), v0, v1, v2, v3
                             )
                     n_sf_u32 = (self.hidden // 32 + 3) // 4
-                    if tid < Int32(n_sf_u32):
-                        b3_st_shared_u32(
-                            s_sf_u8 + Uint32(tid << Int32(2)),
-                            b3_ld_cs_u32(sf_base + Int64(tid) * Int64(4)),
-                        )
+                    for it_sf in cutlass.range_constexpr((n_sf_u32 + 127) // 128):
+                        idx_sf = Int32(it_sf * 128) + tid
+                        if idx_sf < Int32(n_sf_u32):
+                            b3_st_shared_u32(
+                                s_sf_u8 + Uint32(idx_sf << Int32(2)),
+                                b3_ld_cs_u32(sf_base + Int64(idx_sf) * Int64(4)),
+                            )
                     cute.arch.sync_threads()
                     last_tok = tok
 
@@ -943,7 +939,9 @@ class BvtDualAtomDecodeKernel:
 
                     if is_active != Int32(0):
                         tok_active = Int32(1)
-                        wk = b3_ld_nc_f32(twts_i64 + Int64(route) * Int64(4))
+                        wk = Float32(0.0)
+                        if per_route_out == Int32(0):
+                            wk = b3_ld_nc_f32(twts_i64 + Int64(route) * Int64(4))
                         rate2 = Int32(b3_ld_nc_u8(w2r_i64 + Int64(eid)))
                         if cutlass.const_expr(self.per_rate_lut):
                             if rate2 != cached_lut_rate:
@@ -1243,46 +1241,16 @@ def query_dual_atom_blocks_per_sm(
     stream: object | None = None,
 ) -> int | None:
     """Query actual ``cuOccupancyMaxActiveBlocksPerMultiprocessor`` for the compiled kernel."""
-    if not torch.cuda.is_initialized():
-        return None
-    with cuda_device_context(device):
-        if isinstance(compiled_program, DeferredCuTeKernel):
-            resolved = getattr(compiled_program, "_resolved", None)
-            if resolved is None:
-                if not allow_load or planning() or compile_only_launches_enabled():
-                    return None
-                if isinstance(stream, torch.cuda.Stream):
-                    with torch.cuda.stream(stream):
-                        capturing = torch.cuda.is_current_stream_capturing()
-                else:
-                    capturing = torch.cuda.is_current_stream_capturing()
-                if capturing:
-                    return None
-                try:
-                    resolved = compiled_program._load()
-                except Exception:
-                    return None
-            compiled_program = resolved
-        executable = getattr(compiled_program, "_executable", None)
-        if executable is None or not getattr(executable, "kernel_info", None):
-            return None
-        library = cuda.CUlibrary(int(executable.library))
-        min_blocks: int | None = None
-        for name in executable.kernel_info:
-            status, kernel_h = cuda.cuLibraryGetKernel(library, name.encode())
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                continue
-            status, func = cuda.cuKernelGetFunction(kernel_h)
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                continue
-            status, bpsm = cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(
-                func, int(threads), int(dynamic_smem_bytes)
-            )
-            if status != cuda.CUresult.CUDA_SUCCESS:
-                return 0
-            val = int(bpsm)
-            min_blocks = val if min_blocks is None else min(min_blocks, val)
-        return min_blocks
+    from b12x.decode._w4a8_layer import query_persistent_blocks_per_sm
+
+    return query_persistent_blocks_per_sm(
+        compiled_program,
+        threads=threads,
+        dynamic_smem_bytes=dynamic_smem_bytes,
+        allow_load=allow_load,
+        device=device,
+        stream=stream,
+    )
 
 
 @program_cache

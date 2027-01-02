@@ -3588,11 +3588,13 @@ class BvtMultiAtomTPMoE:
         return entry
 
     def _can_use_dual_atom_kernel(self, M: int) -> bool:
+        m = int(M)
         ref = self.atoms[0]
         return (
             self.num_atoms == 2
             and self.tile_layout == "hyb_n32k64"
-            and 1 <= int(M) <= self.dual_atom_max_m
+            and 1 <= m <= self.dual_atom_max_m
+            and m * self.topk <= 128
             and ref.w1_sign_xor_mode == self.sign_xor_mode
             and ref.w2_sign_xor_mode == self.sign_xor_mode
             and not getattr(ref, "_has_distinct_w2_lut", False)
@@ -3674,8 +3676,13 @@ class BvtMultiAtomTPMoE:
                 else topk_weights.to(torch.float32).contiguous()
             )
             p_wts = _ptr(wts_c)
-        else:
+        elif per_route_out:
             p_wts = sptrs["d_meta"]
+        else:
+            raise ValueError(
+                "BvtMultiAtomTPMoE dual-atom decode requires topk_weights "
+                "when per_route_out=False"
+            )
         if prepacked_input:
             p_x = sptrs["packed_a"]
         else:
@@ -3915,8 +3922,9 @@ class BvtMultiAtomTPMoE:
         if force_dual_atom is True and not self._can_use_dual_atom_kernel(M):
             raise ValueError(
                 f"force_dual_atom=True requires num_atoms==2, tile_layout=='hyb_n32k64', "
-                f"and 1 <= M <= {self.dual_atom_max_m}; got num_atoms={self.num_atoms}, "
-                f"tile_layout={self.tile_layout!r}, M={M}"
+                f"1 <= M <= {self.dual_atom_max_m}, and M * topk <= 128; got "
+                f"num_atoms={self.num_atoms}, tile_layout={self.tile_layout!r}, "
+                f"M={M}, topk={self.topk}"
             )
         use_dual = (
             self._can_use_dual_atom_kernel(M)
