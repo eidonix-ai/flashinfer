@@ -258,6 +258,22 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
         (8, 4096, 3584, 1),
         (4, 4096, 6656, 1),
         (8, 4096, 7680, 1),
+        # Wide-K (7680 < K <= 25088, 2048 <= N <= 65536, N >= 3072 or sk64 >= 2).
+        (1, 2048, 8704, 2),
+        (8, 2048, 19968, 2),
+        (1, 3072, 8448, 1),
+        (8, 4096, 9984, 1),
+        (1, 6656, 9984, 1),
+        (8, 6656, 9984, 1),
+        (1, 6656, 19968, 1),
+        (8, 6656, 19968, 1),
+        (8, 16384, 16128, 1),
+        (1, 24576, 9984, 1),
+        (16, 24576, 19968, 1),
+        (16, 32768, 9984, 1),
+        (16, 65536, 14848, 1),
+        (1, 6656, 24832, 1),
+        (8, 4096, 25088, 1),
         # Short K=1024 wide-N (3072 <= N <= 16384, M <= 8).
         (1, 3072, 1024, 1),
         (8, 4096, 1024, 1),
@@ -266,9 +282,27 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     ):
         _assert_contract(_q(m, n, k), sm121, _tc(64, exp_sk, 4))
 
+    # MXFP4 a16 inherits the same wide-K SM121 tile_n=64 default.
+    for m, n, k, exp_sk in (
+        (1, 2048, 19968, 2),
+        (1, 6656, 9984, 1),
+        (8, 6656, 19968, 1),
+        (16, 32768, 9984, 1),
+    ):
+        _assert_contract(
+            replace(_q(m, n, k), recipe="mxfp4", global_scale_kind="none"),
+            sm121,
+            _tc(64, exp_sk, 4),
+        )
+
     # Auto mode with activation scale at M <= 8 inherits the same SM121 TC-GEMV defaults.
     _assert_contract(
         _q(4, 4096, 2560, activation_mode="auto", activation_scale_available=True),
+        sm121,
+        _tc(64, 1, 4),
+    )
+    _assert_contract(
+        _q(4, 6656, 9984, activation_mode="auto", activation_scale_available=True),
         sm121,
         _tc(64, 1, 4),
     )
@@ -276,6 +310,9 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     # Zero caller workspace falls back to split_k=1 and still selects tile_n=64 for K >= 1536.
     _assert_contract(_q(4, 1536, 2560, workspace_nbytes=0), sm121, _tc(64, 1, 4))
     _assert_contract(_q(8, 2560, 2560, workspace_nbytes=0), sm121, _tc(64, 1, 4))
+    # Wide-K N >= 3072 keeps tile_n=64 under zero workspace; N=2048 drops to tile_n=16 (sk64=1 < 48 CTAs).
+    _assert_contract(_q(1, 6656, 9984, workspace_nbytes=0), sm121, _tc(64, 1, 4))
+    _assert_contract(_q(1, 2048, 19968, workspace_nbytes=0), sm121, _tc(16, 1, 4))
     # Short K < 1536 with N < 3072 stays on tile_n=16 even under zero workspace.
     _assert_contract(_q(4, 1024, 512, workspace_nbytes=0), sm121, _tc(16, 1, 4))
 
@@ -307,6 +344,15 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     _assert_contract(_q(17, 640, 2560), sm121, _tc(16, 2, 4))
     _assert_contract(_q(32, 640, 2560), sm121, _tc(16, 2, 4))
     _assert_contract(_q(8, 4096, 1408), sm121, _tc(16, 1, 4))
+    # Wide-K negative boundaries: N=1024, odd-256 at N=2048, k%1024==0, and K > 25088 stay unchanged.
+    _assert_contract(_q(1, 1024, 8704), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(8, 1024, 19968), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(1, 2048, 9984), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(1, 4096, 8192), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(8, 24576, 12288), sm121, _tc(32, 1, 8))
+    _assert_contract(_q(16, 32768, 16384), sm121, _tc(32, 1, 8))
+    _assert_contract(_q(1, 6656, 25344), sm121, _tc(16, 1, 4))
+    _assert_contract(_q(1, 6656, 28672), sm121, _tc(16, 1, 4))
 
     # SM120, SM103, and device=None defaults remain unchanged.
     _assert_contract(_q(1, 4096, 2560), sm120, _tc(16, 1, 4))
@@ -315,20 +361,57 @@ def test_sm121_nvfp4_tc_gemv_chunk_k_and_warp_defaults() -> None:
     _assert_contract(_q(8, 640, 2560), sm120, _tc(16, 2, 4))
     _assert_contract(_q(1, 2048, 1280), sm120, _tc(16, 1, 4))
     _assert_contract(_q(1, 24576, 2560), sm120, _tc(64, 1, 4))
+    _assert_contract(_q(1, 6656, 9984), sm120, _tc(16, 1, 4))
+    _assert_contract(_q(1, 6656, 19968), sm120, _tc(16, 1, 4))
     assert TUNING.default_config(_q(4, 4096, 2560), sm103) == BlockscaledConfig(
         mode="a16", tile_m=16, tile_n=128, tile_k=64, split_k=4
+    )
+    assert TUNING.default_config(_q(4, 6656, 9984), sm103) == BlockscaledConfig(
+        mode="a16", tile_m=16, tile_n=128, tile_k=64, split_k=2
     )
     assert TUNING.default_config(_q(4, 4096, 2560), None) == BlockscaledConfig(
         mode="a16", tile_n=64, tile_k=64, split_k=1
     )
+    assert TUNING.default_config(_q(4, 6656, 9984), None) == BlockscaledConfig(
+        mode="a16", tile_n=64, tile_k=64, split_k=1
+    )
 
-    # Fast parameter-space validation across a wide SM121/SM120 grid.
-    for dev in (sm121, sm120):
+    # Fast parameter-space validation across a wide SM121 (40/44/48-SM) / SM120 grid.
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10 40SM")
+    for dev in (sm121, sm121_40, sm120):
         for m in (1, 4, 8, 12, 16, 17, 24, 32, 48, 64):
-            for n in (256, 512, 640, 1024, 1536, 2048, 3072, 4096, 8256, 24576, 65536):
+            for n in (
+                256,
+                512,
+                640,
+                1024,
+                1536,
+                2048,
+                3072,
+                4096,
+                6656,
+                8256,
+                24576,
+                65536,
+            ):
                 if m > 32 and n < 1024:
                     continue
-                for k in (512, 1024, 1280, 1536, 2048, 2560, 3584, 4096, 5120, 7680):
+                for k in (
+                    512,
+                    1024,
+                    1280,
+                    1536,
+                    2048,
+                    2560,
+                    3584,
+                    4096,
+                    5120,
+                    7680,
+                    8448,
+                    9984,
+                    19968,
+                    25088,
+                ):
                     for ws in (None, 0):
                         q = _q(m, n, k, workspace_nbytes=ws)
                         cfg = TUNING.default_config(q, dev)
@@ -2188,3 +2271,237 @@ def test_sm121_nvfp4_mxfp4_tc_gemv_12mib_evict_first_gpu_parity(
             assert_close(out, -ref)
         finally:
             graph.reset()
+
+
+def test_sm121_nvfp4_vocab_sharded_and_m16_non1024k_defaults() -> None:
+    """SM121 NVFP4 vocab defaults extend warps=16 to 49152<=N<131072 (M<=12) and tile_n=64 to M=13..16 non-1024 K."""
+    from dataclasses import replace
+
+    from b12x.gemm.blockscaled._tuning import (
+        BlockscaledConfig,
+        BlockscaledQuery,
+        TUNING,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm121_40 = DeviceIdentity("nvidia", (12, 1), 40, "NVIDIA GB10 40SM")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+
+    def _q(
+        m: int,
+        n: int,
+        k: int,
+        *,
+        recipe: str = "nvfp4",
+        ws: int | None = None,
+    ) -> BlockscaledQuery:
+        return BlockscaledQuery(
+            recipe=recipe,
+            num_tokens=m,
+            in_features=k,
+            padded_in_features=k,
+            out_features=n,
+            activation_mode="a16",
+            activation_scale_available=False,
+            global_scale_kind="multiplier" if recipe == "nvfp4" else "none",
+            autotune_effort="default",
+            workspace_nbytes=ws,
+        )
+
+    def _tc(tile_n: int, split_k: int, warps: int) -> BlockscaledConfig:
+        return BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=tile_n,
+            tile_k=64,
+            split_k=split_k,
+            mma_warps=warps,
+            a16_backend="tc_gemv",
+        )
+
+    def _check(q: BlockscaledQuery, dev: DeviceIdentity, expected: BlockscaledConfig):
+        cfg = TUNING.default_config(q, dev)
+        assert cfg == expected, (q, dev, cfg, expected)
+        TUNING.validate_config(q, cfg, dev)
+        TUNING.parameter_space(q, dev).validate(TUNING.config_payload(cfg))
+        choices = {c for _, c in TUNING.choices(q, dev)}
+        assert cfg in choices
+        off = [c for _, c in TUNING.choices(replace(q, autotune_effort="off"), dev)]
+        assert off == [cfg]
+
+    want_w16 = _tc(16, 1, 16)
+    want_n64 = _tc(64, 1, 4)
+
+    # Rule 1: Sharded vocab-scale NVFP4 (49152 <= N < 131072, 3072 <= K <= 7168, M <= 12).
+    for dev in (sm121, sm121_40):
+        for n in (49152, 65536, 81920, 98304, 101056, 129280):
+            for k in (3072, 3584, 4096, 5120, 6656, 7168):
+                for m in (1, 8, 12):
+                    for ws in (None, 0):
+                        _check(_q(m, n, k, ws=ws), dev, want_w16)
+
+    # Rule 2: Vocab-scale NVFP4 M=13..16 non-1024-multiple K (65536 < N <= 202048, 3584 <= K <= 9984).
+    for dev in (sm121, sm121_40):
+        for n in (81920, 101056, 151936, 202048):
+            for k in (3584, 6656, 9984):
+                for m in (13, 14, 16):
+                    for ws in (None, 0):
+                        _check(_q(m, n, k, ws=ws), dev, want_n64)
+
+    # Negative boundaries on SM121 remain unchanged.
+    for m, n, k, expected in (
+        # Below N=49152 lower bound for warps=16.
+        (1, 32768, 4096, _tc(32, 1, 8)),
+        (12, 32768, 6656, _tc(64, 1, 4)),
+        # Outside K in [3072, 7168] for 49152 <= N < 131072, M <= 12.
+        (8, 101056, 2560, _tc(32, 1, 4)),
+        (8, 101056, 7680, _tc(32, 1, 4)),
+        (8, 101056, 8192, _tc(32, 1, 8)),
+        # M=13..16 at 49152 <= N <= 65536 does not take warps=16; preserves prior K%1024 rule.
+        (16, 49152, 3072, _tc(32, 1, 4)),
+        (16, 65536, 4096, _tc(32, 1, 8)),
+        (16, 65536, 6656, _tc(64, 1, 4)),
+        # M=13..16 at 65536 < N <= 202048 with K % 1024 == 0 stays on tile_n=32.
+        (16, 101056, 4096, _tc(32, 1, 8)),
+        (16, 101056, 5120, _tc(32, 1, 4)),
+        (16, 101056, 7168, _tc(32, 1, 4)),
+        (16, 202048, 4096, _tc(32, 1, 8)),
+        (16, 202048, 5120, _tc(32, 1, 4)),
+        (16, 202048, 7168, _tc(32, 1, 4)),
+        # Outside K in [3584, 9984] or N > 202048 for M=13..16 non-1024 K.
+        (16, 101056, 2560, _tc(32, 1, 4)),
+        (16, 101056, 10496, _tc(32, 1, 4)),
+        (16, 248320, 6656, _tc(32, 1, 4)),
+        # M > 16 keeps tile_n=64 default.
+        (17, 101056, 6656, _tc(64, 1, 4)),
+        (24, 101056, 6656, _tc(64, 1, 4)),
+    ):
+        _check(_q(m, n, k), sm121, expected)
+
+    # MXFP4 remains unchanged in both new NVFP4 vocab bands.
+    for m, n, k in ((8, 101056, 6656), (16, 101056, 6656), (16, 202048, 6656)):
+        q_mx = _q(m, n, k, recipe="mxfp4", ws=0)
+        cfg_mx = TUNING.default_config(q_mx, sm121)
+        assert cfg_mx == _tc(32, 1, 4), (q_mx, cfg_mx)
+        TUNING.validate_config(q_mx, cfg_mx, sm121)
+
+    # SM120, SM103, and device=None remain unchanged.
+    for m, n, k in ((1, 101056, 6656), (12, 49152, 4096), (16, 101056, 6656)):
+        q = _q(m, n, k)
+        assert TUNING.default_config(q, sm120) == _tc(64, 1, 4)
+        assert all(c.mma_warps != 16 for _, c in TUNING.choices(q, sm120))
+        assert TUNING.default_config(q, sm103) == BlockscaledConfig(
+            mode="a16", tile_m=16, tile_n=128, tile_k=128, split_k=1
+        )
+        assert TUNING.default_config(q, None) == BlockscaledConfig(
+            mode="a16", tile_n=64, tile_k=64, split_k=1
+        )
+
+
+@pytest.mark.parametrize(
+    ("m", "n", "k", "expected_tn", "expected_warps"),
+    [
+        (1, 101056, 6656, 16, 16),
+        (12, 49152, 4096, 16, 16),
+        (16, 101056, 6656, 64, 4),
+    ],
+)
+def test_sm121_nvfp4_vocab_sharded_and_m16_cuda_graph_parity(
+    m: int,
+    n: int,
+    k: int,
+    expected_tn: int,
+    expected_warps: int,
+) -> None:
+    """Verify SM121 default NVFP4 sharded-vocab warps=16 and M=16 non-1024 K tile_n=64 CUDA-graph parity."""
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.gemm import blockscaled
+    from b12x.gemm.blockscaled._a16 import _weight_parts
+    from b12x.preparation import PreparationSession, PreparedCall, detect_device
+    from b12x.quantization import swizzle_block_scale
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    if detect_device(device).identity.compute_capability != (12, 1):
+        pytest.skip("SM121 default-path GPU parity test")
+
+    torch.manual_seed(12900 + m * 31 + k)
+    x = (torch.randn((m, k), dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    values = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=device)
+    scales = torch.full((n, k // 16), 0.5, dtype=torch.float8_e4m3fn, device=device)
+    gain = torch.tensor([0.05], dtype=torch.float32, device=device)
+    w = blockscaled.pack_weight(
+        values,
+        swizzle_block_scale(scales),
+        recipe="nvfp4",
+        global_scale=gain,
+        global_scale_kind="multiplier",
+    )
+    out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
+    ref_out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=device)
+    pv, sc, gn, _ = _weight_parts(w)
+
+    q = blockscaled.query_from_call(x, w, out=out, activation_mode="a16")
+    plan_def = blockscaled.plan(q)
+    ref_cfg = blockscaled.BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=32,
+        tile_k=64,
+        split_k=1,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+    )
+    plan_ref = blockscaled.plan(q, override=ref_cfg)
+    with PreparationSession(device=device, autotune=False) as session:
+        session.prepare(
+            (
+                plan_def.request(
+                    name=f"def_{m}_{n}_{k}",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(x, pv, sc, gn, out=out, workspace=None),
+                    ),
+                ),
+                plan_ref.request(
+                    name=f"ref_{m}_{n}_{k}",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(x, pv, sc, gn, out=ref_out, workspace=None),
+                    ),
+                ),
+            )
+        )
+        cfg = plan_def.selection.config
+        assert cfg == blockscaled.BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=expected_tn,
+            tile_k=64,
+            split_k=1,
+            mma_warps=expected_warps,
+            a16_backend="tc_gemv",
+        )
+        session.freeze()
+
+        graph = torch.cuda.CUDAGraph()
+        with kernel_resolution_guard("sm121 nvfp4 vocab sharded+m16 capture"):
+            with torch.cuda.graph(graph):
+                blockscaled.mm(x, w, out=out, plan=plan_def)
+            try:
+                for _ in range(3):
+                    x.normal_(std=0.25)
+                    out.fill_(float("nan"))
+                    ref_out.fill_(float("nan"))
+                    graph.replay()
+                    blockscaled.mm(x, w, out=ref_out, plan=plan_ref)
+                    torch.cuda.synchronize(device)
+                    assert torch.isfinite(out).all()
+                    assert torch.isfinite(ref_out).all()
+                    cos = torch.nn.functional.cosine_similarity(
+                        out.float().flatten(), ref_out.float().flatten(), dim=0
+                    )
+                    assert cos >= 0.9999
+                    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+            finally:
+                graph.reset()

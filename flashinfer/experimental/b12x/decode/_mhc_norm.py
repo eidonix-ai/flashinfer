@@ -270,11 +270,11 @@ def _mhc_spin_wait_eq_i32(addr: Int64, expected: Int32, *, loc=None, ip=None) ->
             .reg .pred wait_p;
             .reg .s32 seen;
         mhc_fn_spin_eq:
-            ld.global.cg.s32 seen, [$0];
+            ld.relaxed.gpu.global.s32 seen, [$0];
             setp.ne.s32 wait_p, seen, $1;
             @wait_p nanosleep.u32 16;
             @wait_p bra mhc_fn_spin_eq;
-            ld.global.acquire.gpu.s32 seen, [$0];
+            fence.acquire.gpu;
         }
         """,
         "l,r,~{memory}",
@@ -1375,10 +1375,11 @@ def rmsnorm_mxfp8_tile_warp(
         # 4 consecutive lanes = 32 elements = 1 exact MXFP8 K32 block.
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
         max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+        raw_max_abs = max_abs
         if const_expr(min_amax > 0.0):
             max_abs = fmax_f32(max_abs, Float32(min_amax))
         _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
-        if max_abs == Float32(0.0):
+        if raw_max_abs == Float32(0.0):
             scale_byte = Uint32(127)
         inv_sc = ue8m0_to_output_scale(scale_byte)
         word_base = Int64(row) * Int64(hidden_size // 4) + Int64(pack * Int32(2))
