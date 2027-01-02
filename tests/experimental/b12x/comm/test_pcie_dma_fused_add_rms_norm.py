@@ -236,6 +236,7 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
 ) -> None:
     main_waits: list[int] = []
     copy_waits: list[int] = []
+    sent_records: list[int] = []
     ops: list[tuple[str, int]] = []
 
     class _FakeEvent:
@@ -243,7 +244,8 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
             self.idx = idx
 
         def record(self, stream) -> None:
-            del stream
+            if stream.name == "copy" and 0 <= self.idx < pcie_dma.FLAG_SLOTS:
+                sent_records.append(self.idx)
 
     class _FakeStream:
         def __init__(self, name: str) -> None:
@@ -320,6 +322,7 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
         else [k * pieces + p for k in range(3) for p in range(pieces)]
     )
     assert main_waits == expected_main_waits
+    assert sent_records == expected_main_waits
 
     # Verify cross-stream copy_stream waits:
     # - Always starts with _input_ready (-1).
@@ -374,6 +377,105 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
         assert ch.supports_fused_add_rms_norm(inp) is False
 
 
+def test_memop_compressed_single_piece_crossover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _pieces_override=0 clamps <= 16 MiB compressed memop ring shards to pieces=1 and keeps > 16 MiB at pieces=2."""
+
+    class _FakeEvent:
+        def record(self, _stream) -> None:
+            pass
+
+    class _FakeStream:
+        def wait_event(self, _ev) -> None:
+            pass
+
+        def wait_stream(self, _other) -> None:
+            pass
+
+    class _FakeTensor:
+        def __init__(self, total_elems: int, ptr: int) -> None:
+            self.dtype = torch.bfloat16
+            self._total_elems = total_elems
+            self._ptr = ptr
+
+        def element_size(self) -> int:
+            return 2
+
+        def numel(self) -> int:
+            return self._total_elems
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+    main_stream = _FakeStream()
+    copy_stream = _FakeStream()
+    flag_stream = _FakeStream()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: main_stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev=None: None)
+
+    def _run_case(shard_bytes: int, *, use_memop: bool) -> tuple[int, int]:
+        quant_calls = 0
+        copy_calls = 0
+
+        def _count_quant(*_a) -> None:
+            nonlocal quant_calls
+            quant_calls += 1
+
+        def _count_copy(_dst, _src, nbytes) -> None:
+            nonlocal copy_calls
+            if nbytes > 4:
+                copy_calls += 1
+
+        ch = object.__new__(pcie_dma.PCIeDmaAllReduce)
+        ch.world_size = 4
+        ch.rank = 0
+        ch.device = torch.device("cpu")
+        ch._closed = False
+        ch._fp8 = "i8_ring"
+        ch._fp8_stage = SimpleNamespace(data_ptr=lambda: 0x30000000)
+        ch._fp8_stage_stride = 0x2000000
+        ch._pieces_override = 0
+        ch._use_memop_sync = use_memop
+        ch._copy_stream = copy_stream
+        ch._flag_stream = flag_stream
+        ch._input_ready = _FakeEvent()
+        ch._ag_ready = _FakeEvent()
+        ch._piece_events = [_FakeEvent() for _ in range(pcie_dma.MAX_PIECES)]
+        ch._a2a_qdone = [_FakeEvent() for _ in range(pcie_dma.MAX_PIECES)]
+        ch._sent_events = [_FakeEvent() for _ in range(pcie_dma.FLAG_SLOTS)]
+        ch._copied_events = [_FakeEvent() for _ in range(pcie_dma.FLAG_SLOTS)]
+        ch._const_one = SimpleNamespace(data_ptr=lambda: 0x40000000)
+        ch._ar_scratch_ptr = lambda owner, step: 0x10000000 + owner * 0x100000 + step
+        ch._flag_ptr = lambda r, s: 0x20000000 + r * 0x1000 + s * 128
+        ch._send_counter_ptr = lambda s: 0x21000000 + s * 4
+        ch._wait_flags = lambda _slots, _memop: None
+        ch._finish_done_barrier = lambda *a, **k: None
+        ch._kernels = SimpleNamespace(
+            dma_copy=_count_copy,
+            dma_set_flag=lambda *_a: None,
+            dma_quant_i8=_count_quant,
+            dma_dequant_store_i8=lambda *_a: None,
+            dma_dequant_add_quant_i8=lambda *_a: None,
+        )
+
+        shard_elems = shard_bytes // 2
+        inp = _FakeTensor(4 * shard_elems, 0x10000000)
+        out = _FakeTensor(4 * shard_elems, 0x18000000)
+        ch._run_prepared_ring(inp, out)
+        return quant_calls, copy_calls
+
+    cutoff = pcie_dma._MEMOP_COMPRESSED_SINGLE_PIECE_MAX_BYTES
+    assert cutoff == 16 << 20
+    # At the 16 MiB boundary: memop compressed ring clamps pieces=2 -> pieces=1.
+    assert _run_case(cutoff, use_memop=True) == (1, 6)
+    # Just above 16 MiB (divisible by 2 * 128 * 2 = 512 bytes): retains pieces=2.
+    assert _run_case(cutoff + 512, use_memop=True) == (2, 12)
+    # Non-memop compressed ring does not apply the single-piece clamp at 16 MiB.
+    assert _run_case(cutoff, use_memop=False) == (2, 12)
+
+
 def test_dma_codec_and_non_codec_grid_clamping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -417,10 +519,9 @@ def test_dma_codec_and_non_codec_grid_clamping(
 def test_dma_fused_add_rms_norm_alignment_aliasing_and_eps_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify 16B alignment, aliasing, eps >= 0, and compressed-ring guards raise ValueError."""
+    """Verify 16B alignment, 4B payload/scale alignment across all codecs, aliasing, eps >= 0, and compressed-ring guards."""
     monkeypatch.setattr(dk, "current_cuda_stream", lambda: 0)
-    monkeypatch.setattr(dk, "_ptr", lambda dtype, addr, align: addr)
-    launched: list[int] = []
+    launched: list[tuple[int, int]] = []
     kernels = dk.DmaKernels(ipc=None)
     kernels.install(
         dk.DmaLaunchers(
@@ -428,8 +529,12 @@ def test_dma_fused_add_rms_norm_alignment_aliasing_and_eps_validation(
             wait_flag=lambda *a: None,
             add=(),
             wait_add=(),
-            dequant_add_rms_norm_rbw_false=lambda *a: launched.append(0),
-            dequant_add_rms_norm_rbw_true=lambda *a: launched.append(1),
+            dequant_add_rms_norm_rbw_false=lambda *a: launched.append(
+                (0, int(a[5]._pointer))
+            ),
+            dequant_add_rms_norm_rbw_true=lambda *a: launched.append(
+                (1, int(a[5]._pointer))
+            ),
         )
     )
 
@@ -440,19 +545,25 @@ def test_dma_fused_add_rms_norm_alignment_aliasing_and_eps_validation(
         with pytest.raises(ValueError, match=f"16-byte aligned {label}"):
             kernels.dma_dequant_add_rms_norm_i8(*ptrs, 4, 128, 1e-5, True)
 
-    # Misaligned 4-byte payload raises ValueError; scales must be 4B-aligned for i8/e4m3, 1B allowed for mx.
-    with pytest.raises(ValueError, match="4-byte aligned payload"):
-        kernels.dma_dequant_add_rms_norm_i8(
-            0x1000, 0x2000, 0x3000, 0x4000, 0x5002, 0x6000, 4, 128, 1e-5, True
-        )
-    with pytest.raises(ValueError, match="4-byte aligned scales"):
-        kernels.dma_dequant_add_rms_norm_i8(
-            0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6001, 4, 128, 1e-5, True
-        )
-    kernels.dma_dequant_add_rms_norm_mx(
-        0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6001, 4, 128, 1e-5, False
-    )
-    assert launched == [0]
+    # Misaligned 4-byte payload or scales raise ValueError across all codecs (e4m3, i8, mx).
+    for fn in (
+        kernels.dma_dequant_add_rms_norm,
+        kernels.dma_dequant_add_rms_norm_i8,
+        kernels.dma_dequant_add_rms_norm_mx,
+    ):
+        with pytest.raises(ValueError, match="4-byte aligned payload"):
+            fn(0x1000, 0x2000, 0x3000, 0x4000, 0x5002, 0x6000, 4, 128, 1e-5, True)
+        with pytest.raises(ValueError, match="4-byte aligned scales"):
+            fn(0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6001, 4, 128, 1e-5, True)
+
+    # Valid aligned pointers succeed through real (unmocked) dk._ptr for all codecs.
+    for fn in (
+        kernels.dma_dequant_add_rms_norm,
+        kernels.dma_dequant_add_rms_norm_i8,
+        kernels.dma_dequant_add_rms_norm_mx,
+    ):
+        fn(0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 4, 128, 1e-5, False)
+    assert launched == [(0, 0x6000), (0, 0x6000), (0, 0x6000)]
 
     # Negative / non-finite eps rejected.
     for bad_eps in (-1e-5, float("nan"), float("inf")):
@@ -629,6 +740,61 @@ def test_dma_fused_add_rms_norm_alignment_aliasing_and_eps_validation(
             res_out,
             fused_rms=(res, weight, res_out, out, 1e-5, False),
         )
+
+    # Verify _prime_prepared primes _dequant_add_rms_norm at the exact 512-byte stage floor.
+    primed_rms: list[tuple[object, ...]] = []
+    stage_raw = torch.empty(512 + 16, dtype=torch.uint8)
+    stage_off = (16 - (stage_raw.data_ptr() % 16)) % 16
+    stage_512 = stage_raw[stage_off : stage_off + 512]
+    stage_base = stage_512.data_ptr()
+    assert stage_base % 16 == 0
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _d=None: SimpleNamespace(synchronize=lambda: None),
+    )
+    ch_prime = object.__new__(pcie_dma.PCIeDmaAllReduce)
+    ch_prime.world_size = 2
+    ch_prime.rank = 0
+    ch_prime.device = torch.device("cpu")
+    ch_prime._use_memop_sync = False
+    ch_prime._fp8 = "i8_ring"
+    ch_prime._fp8_stage = stage_512
+    ch_prime._flag_ptr = lambda _r, _s: 0x10000
+    ch_prime._send_counter_ptr = lambda _s: 0x20000
+    ch_prime._wait_counter_ptr = lambda _s: 0x30000
+    ch_prime._wait_done_ptr = lambda _s: 0x40000
+    ch_prime._kernels = SimpleNamespace(
+        install=lambda _l: None,
+        dma_set_flag=lambda *_a: None,
+        dma_wait_flag=lambda *_a: None,
+        dma_copy=lambda *_a: None,
+        dma_sm_copy=lambda *_a: None,
+        dma_add=lambda *_a, **_k: None,
+        dma_add3=lambda *_a: None,
+        _quant=lambda *_a: None,
+        _dequant_store=lambda *_a: None,
+        _dequant_add_quant=lambda *_a: None,
+        _dequant_add_rms_norm=lambda *a: primed_rms.append(a),
+    )
+    ch_prime._prime_prepared(
+        SimpleNamespace(require_runtime=lambda _r: None, launchers=None)
+    )
+    assert len(primed_rms) == 2
+    assert [call[-1] for call in primed_rms] == [False, True]
+    for call in primed_rms:
+        codec_arg, res_out_p, norm_out_p, res_p, w_p, pay_p, sc_p, r_arg, h_arg = call[
+            :9
+        ]
+        assert codec_arg == "i8"
+        assert r_arg == 1 and h_arg == pcie_dma.FP8_QUANT_BLOCK
+        assert res_out_p % 16 == 0 and norm_out_p % 16 == 0
+        assert res_p % 16 == 0 and w_p % 16 == 0
+        assert pay_p % 4 == 0 and sc_p % 4 == 0
+        assert res_out_p != norm_out_p
+        assert stage_base <= res_out_p and norm_out_p + 256 <= stage_base + 512
+        assert stage_base <= pay_p and sc_p + 4 <= stage_base + 512
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

@@ -2368,7 +2368,8 @@ class PCIeDmaAllReduce:
                     kernels.dma_copy(send_dst, send_src, send_bytes)
                     if use_memop:
                         kernels.dma_copy(self._flag_ptr(nxt, s_idx), const_one, 4)
-                        sent[s_idx].record(copy_stream)
+                        if reduce_phase and not compressed_ring:
+                            sent[s_idx].record(copy_stream)
                     else:
                         copied[s_idx].record(copy_stream)
                 if not use_memop:
@@ -4407,24 +4408,21 @@ class PCIeDmaAllReduce:
                     FP8_QUANT_BLOCK,
                     True,
                 )
-                if (
-                    self._fp8 in ("ring", "i8_ring", "mx_ring")
-                    and self._fp8_stage.numel() >= 1024
-                    and stage % 16 == 0
-                ):
+                if self._fp8 in ("ring", "i8_ring", "mx_ring"):
+                    # Single-row (hidden=128) prime fits within the 512-byte stage
+                    # floor: Phase 1 reads payload/scales at [256, 388) and updates
+                    # res_out/residual at [0, 256); after sync_threads(), Phase 2
+                    # reads weight at [0, 256) and writes norm_out at [256, 512).
                     norm_out = stage + 256
-                    weight_buf = stage + 512
-                    rms_payload = stage + 768
-                    rms_scales = stage + 896
                     for rbw in (False, True):
                         self._kernels._dequant_add_rms_norm(
                             codec,
                             source,
                             norm_out,
                             source,
-                            weight_buf,
-                            rms_payload,
-                            rms_scales,
+                            source,
+                            payload,
+                            scales,
                             1,
                             FP8_QUANT_BLOCK,
                             1e-5,

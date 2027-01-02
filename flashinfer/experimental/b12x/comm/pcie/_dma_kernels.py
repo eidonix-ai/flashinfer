@@ -32,7 +32,7 @@ from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
     f16x2_to_f32x2,
 )
-from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
+from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32, sqrt_rn_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cs_v4_u32,
@@ -133,60 +133,6 @@ def _ld_global_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
             loc=loc,
             ip=ip,
         )
-    )
-
-
-@dsl_user_op
-def _st_global_u32(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.u32 [$0], $1;",
-        "l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_f32(addr: Int64, value: Float32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Float32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.f32 [$0], $1;",
-        "l,f",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _st_global_u8(addr: Int64, value: Uint32, *, loc=None, ip=None) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(value).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.u8 [$0], $1;",
-        "l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
     )
 
 
@@ -351,23 +297,6 @@ def _ld_global_cs_v2_u32(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uin
     return (
         Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _sqrt_rn_f32(a: Float32, *, loc=None, ip=None) -> Float32:
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "sqrt.rn.f32 $0, $1;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
     )
 
 
@@ -1078,37 +1007,6 @@ def _store_bf16x4(
         _pack_bf16x2(v0, v1),
         _pack_bf16x2(v2, v3),
     )
-
-
-@cute.jit
-def _warp_amax_32(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Float32:
-    amax = fmax_f32(
-        fmax_f32(fabs_f32(v0), fabs_f32(v1)),
-        fmax_f32(fabs_f32(v2), fabs_f32(v3)),
-    )
-    for offset in cutlass.range_constexpr(5):
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=16 >> offset))
-    return amax
-
-
-@cute.jit
-def _warp_amax_8(v0: Float32, v1: Float32, v2: Float32, v3: Float32) -> Float32:
-    amax = fmax_f32(
-        fmax_f32(fabs_f32(v0), fabs_f32(v1)),
-        fmax_f32(fabs_f32(v2), fabs_f32(v3)),
-    )
-    for offset in cutlass.range_constexpr(3):
-        amax = fmax_f32(
-            amax,
-            cute.arch.shuffle_sync_bfly(
-                # CUDA's ``width=8`` encodes both the 8-lane clamp and the
-                # segment mask in the PTX ``c`` operand: ((32-8)<<8)|7.
-                amax,
-                offset=4 >> offset,
-                mask_and_clamp=0x1807,
-            ),
-        )
-    return amax
 
 
 class _FlagLaunch:
@@ -2083,7 +1981,7 @@ class _DequantAddRmsNormLaunch:
                 total_sq = total_sq + smem_warp_sum[w_idx]
             inv_rms = div_rn_f32(
                 Float32(1.0),
-                _sqrt_rn_f32(div_rn_f32(total_sq, Float32(hidden)) + eps),
+                sqrt_rn_f32(div_rn_f32(total_sq, Float32(hidden)) + eps),
             )
 
             b = Int32(warp) * Int32(2) + subwarp
@@ -3100,10 +2998,10 @@ class DmaKernels:
                 f"DMA dequant_add_rms_norm requires 4-byte aligned payload pointer, "
                 f"got {hex(payload_addr)}"
             )
-        if codec != "mx" and (scales_addr & 3) != 0:
+        if (scales_addr & 3) != 0:
             raise ValueError(
-                f"DMA dequant_add_rms_norm requires 4-byte aligned scales pointer for "
-                f"codec={codec!r}, got {hex(scales_addr)}"
+                f"DMA dequant_add_rms_norm requires 4-byte aligned scales pointer, "
+                f"got {hex(scales_addr)}"
             )
         launchers = self._require_launchers()
         raw = (
