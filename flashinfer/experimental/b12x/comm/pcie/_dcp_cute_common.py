@@ -183,6 +183,7 @@ def block_pair_barrier(
     rank: int,
     world_size: int,
     max_blocks: int,
+    nanosleep_ns: cutlass.Constexpr[int] = 0,
 ) -> None:
     """Match the native per-block, per-peer double-buffered barrier."""
     # Producer side: every warp flushes its own global/PCIe staging stores to
@@ -228,7 +229,8 @@ def block_pair_barrier(
             _store_release_sys_u32(peer_signal + peer_index, value)
             observed = _load_relaxed_sys_u32(self_signal + mine_index)
             while observed != value:
-                _nanosleep(Uint32(1000))
+                if cutlass.const_expr(nanosleep_ns > 0):
+                    _nanosleep(Uint32(nanosleep_ns))
                 observed = _load_relaxed_sys_u32(self_signal + mine_index)
             _fence_acquire_sys()
 

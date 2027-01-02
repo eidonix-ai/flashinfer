@@ -12,6 +12,7 @@ replay without host patching.
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Sequence
 from contextlib import contextmanager, suppress
@@ -81,6 +82,7 @@ PCIE_DMA_SUPPORTS_HALF_SLOT_AR = True
 PCIE_DMA_RS_SUPPORTS_P2P_DONE_EVENT = True
 PCIE_DMA_SUPPORTS_SYM_AG_FAST = True
 _AG_SINGLE_PIECE_MAX_BYTES = 3 << 20
+_MEMOP_COMPRESSED_SINGLE_PIECE_MAX_BYTES = 16 << 20
 
 
 class _ScratchSlabView:
@@ -981,6 +983,11 @@ class PCIeDmaAllReduce:
         """Persistent CUDA event recorded after ReduceScatter P2P finishes (before dma_add3)."""
         return self._p2p_done_event
 
+    @property
+    def uses_memop_sync(self) -> bool:
+        """True when this channel uses zero-SM CUDA stream memory-op synchronization."""
+        return bool(getattr(self, "_use_memop_sync", False))
+
     @staticmethod
     def _done_slot_tp4(dst: int, src: int) -> int:
         return _MEMOP_DONE_TP4_FLAG_BASE + dst * 3 + (src - int(src > dst))
@@ -1319,31 +1326,38 @@ class PCIeDmaAllReduce:
         inp: torch.Tensor,
         residual: torch.Tensor,
         weight: torch.Tensor,
+        epsilon: float = 1e-6,
         *,
-        eps: float,
         plan: Plan,
-        res_out: Optional[torch.Tensor] = None,
-        norm_out: Optional[torch.Tensor] = None,
-        round_before_weight: bool = True,
+        out: Optional[torch.Tensor] = None,
+        residual_out: Optional[torch.Tensor] = None,
+        round_before_weight: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run compressed-ring all-reduce with fused AG dequant + residual add + RMSNorm."""
+        """Run compressed-ring all-reduce with fused AG dequant + residual add + RMSNorm.
+
+        Matches the ``comm.pcie`` fused-epilogue convention: returns
+        ``(out, residual_out)`` where ``out`` is the normalized activation and
+        ``residual_out`` is the updated residual. ``residual_out`` may alias
+        ``residual`` exactly (in-place update); ``out`` must have disjoint
+        storage.
+        """
         state = require_prepared(plan, "comm.pcie", self.device)
         if not hasattr(state, "require_runtime") or not hasattr(
             state, "run_fused_add_rms_norm"
         ):
             raise TypeError("plan does not contain a prepared DMA channel")
         state.require_runtime(self)
-        if res_out is None:
-            res_out = torch.empty_like(residual)
-        if norm_out is None:
-            norm_out = torch.empty_like(residual)
+        if out is None:
+            out = torch.empty_like(residual)
+        if residual_out is None:
+            residual_out = torch.empty_like(residual)
         return state.run_fused_add_rms_norm(
             inp,
             residual,
             weight,
-            eps=float(eps),
-            res_out=res_out,
-            norm_out=norm_out,
+            float(epsilon),
+            out=out,
+            residual_out=residual_out,
             round_before_weight=bool(round_before_weight),
         )
 
@@ -1834,15 +1848,20 @@ class PCIeDmaAllReduce:
         inp: torch.Tensor,
         residual: torch.Tensor,
         weight: torch.Tensor,
+        epsilon: float,
         *,
-        eps: float,
-        res_out: torch.Tensor,
-        norm_out: torch.Tensor,
+        out: torch.Tensor,
+        residual_out: torch.Tensor,
         round_before_weight: bool,
         state,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         state.require_runtime(self)
         torch.cuda.set_device(self.device)
+        eps_f = float(epsilon)
+        if not (math.isfinite(eps_f) and eps_f >= 0.0):
+            raise ValueError(
+                f"epsilon must be finite and non-negative, got {epsilon!r}"
+            )
         if not self.supports_fused_add_rms_norm(inp):
             raise ValueError(
                 "input does not satisfy compressed-ring fused add+RMSNorm requirements "
@@ -1850,8 +1869,8 @@ class PCIeDmaAllReduce:
             )
         for label, tensor in (
             ("residual", residual),
-            ("res_out", res_out),
-            ("norm_out", norm_out),
+            ("out", out),
+            ("residual_out", residual_out),
         ):
             if (
                 tensor.shape != inp.shape
@@ -1862,6 +1881,10 @@ class PCIeDmaAllReduce:
                 raise ValueError(
                     f"{label} must be contiguous BF16 matching input shape on {self.device}"
                 )
+            if tensor.data_ptr() % 16 != 0:
+                raise ValueError(
+                    f"{label} must be 16-byte aligned for fused add+RMSNorm"
+                )
         if (
             weight.shape != (inp.shape[1],)
             or weight.dtype != torch.bfloat16
@@ -1871,19 +1894,45 @@ class PCIeDmaAllReduce:
             raise ValueError(
                 f"weight must be contiguous BF16 ({inp.shape[1]},) on {self.device}"
             )
+        if weight.data_ptr() % 16 != 0:
+            raise ValueError("weight must be 16-byte aligned for fused add+RMSNorm")
+
+        out_begin = out.data_ptr()
+        out_end = out_begin + out.numel() * out.element_size()
+        res_out_begin = residual_out.data_ptr()
+        res_out_end = res_out_begin + residual_out.numel() * residual_out.element_size()
+        residual_begin = residual.data_ptr()
+        residual_end = residual_begin + residual.numel() * residual.element_size()
+        weight_begin = weight.data_ptr()
+        weight_end = weight_begin + weight.numel() * weight.element_size()
+        if out_begin < res_out_end and res_out_begin < out_end:
+            raise ValueError("out and residual_out must not overlap")
+        if (
+            res_out_begin != residual_begin
+            and res_out_begin < residual_end
+            and residual_begin < res_out_end
+        ):
+            raise ValueError("residual_out may only alias residual exactly")
+        if out_begin < residual_end and residual_begin < out_end:
+            raise ValueError("out must not overlap residual")
+        if (out_begin < weight_end and weight_begin < out_end) or (
+            res_out_begin < weight_end and weight_begin < res_out_end
+        ):
+            raise ValueError("fused add+RMSNorm outputs must not overlap weight")
+
         self._run_prepared_ring(
             inp,
-            res_out,
+            residual_out,
             fused_rms=(
                 residual,
                 weight,
-                res_out,
-                norm_out,
-                float(eps),
+                residual_out,
+                out,
+                eps_f,
                 bool(round_before_weight),
             ),
         )
-        return res_out, norm_out
+        return out, residual_out
 
     def _run_prepared_fp32_ring_tp9(
         self, inp: torch.Tensor, out: torch.Tensor
@@ -2116,13 +2165,18 @@ class PCIeDmaAllReduce:
             compressed_ring
             and use_memop
             and self._pieces_override <= 0
-            and shard_bytes <= (16 << 20)
+            and shard_bytes <= _MEMOP_COMPRESSED_SINGLE_PIECE_MAX_BYTES
         ):
             # Single-piece compressed memop rings halve SM codec launches and
             # CE sync ops for <= 16 MiB shards (e.g. 4K ping-pong microbatches),
             # reducing SM preemption and 300 W TDP contention during overlap.
             pieces = 1
         if fused_rms is not None:
+            if not compressed_ring or dequantize_add_rms_norm is None:
+                raise ValueError(
+                    "fused add+RMSNorm requires a compressed ring with a prepared "
+                    "fused epilogue launcher"
+                )
             (
                 fused_residual,
                 fused_weight,
@@ -4353,6 +4407,29 @@ class PCIeDmaAllReduce:
                     FP8_QUANT_BLOCK,
                     True,
                 )
+                if (
+                    self._fp8 in ("ring", "i8_ring", "mx_ring")
+                    and self._fp8_stage.numel() >= 1024
+                    and stage % 16 == 0
+                ):
+                    norm_out = stage + 256
+                    weight_buf = stage + 512
+                    rms_payload = stage + 768
+                    rms_scales = stage + 896
+                    for rbw in (False, True):
+                        self._kernels._dequant_add_rms_norm(
+                            codec,
+                            source,
+                            norm_out,
+                            source,
+                            weight_buf,
+                            rms_payload,
+                            rms_scales,
+                            1,
+                            FP8_QUANT_BLOCK,
+                            1e-5,
+                            rbw,
+                        )
                 if self._fp8 == "a2a" or self._fp8.endswith("a2a"):
                     sources = [payload] * (self.world_size - 1)
                     self._kernels._dequant_accum(

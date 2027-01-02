@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import pathlib
 import re
 import subprocess
@@ -60,6 +59,7 @@ def test_dma_codec_streaming_and_fused_add_rms_norm_gpu(
         (3, 128, 4),
         (7, 384, 4),
         (16, 6144, 0),
+        (16, 8192, 0),
         (128, 6144, 0),
     ]:
         elems = rows * hidden
@@ -227,15 +227,15 @@ def test_dma_codec_and_fused_rms_zero_local_spills_cuobjdump(
         assert checked >= 5, f"expected >=5 codec cubins checked, got {checked}"
 
 
-@pytest.mark.parametrize(
-    "fp8_mode,expected_waits", [("i8_ring", []), ("i8", [0, 1, 2])]
-)
+@pytest.mark.parametrize("pieces", [1, 2])
+@pytest.mark.parametrize("fp8_mode", ["i8_ring", "i8"])
 def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
     monkeypatch: pytest.MonkeyPatch,
     fp8_mode: str,
-    expected_waits: list[int],
+    pieces: int,
 ) -> None:
-    waited_events: list[int] = []
+    main_waits: list[int] = []
+    copy_waits: list[int] = []
     ops: list[tuple[str, int]] = []
 
     class _FakeEvent:
@@ -251,7 +251,9 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
 
         def wait_event(self, ev) -> None:
             if self.name == "main":
-                waited_events.append(ev.idx)
+                main_waits.append(ev.idx)
+            elif self.name == "copy":
+                copy_waits.append(ev.idx)
 
         def wait_stream(self, other) -> None:
             del other
@@ -275,9 +277,10 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
     ch.all_reduce_max_bytes = 64 << 20
     ch.shard_capacity = 16 << 20
     ch._fp8 = fp8_mode
-    ch._fp8_stage = torch.empty(4 * 8192, dtype=torch.uint8)
-    ch._fp8_stage_stride = 8192
-    ch._pieces_override = 1
+    ch._fp8_stage = torch.empty(4 * 16384, dtype=torch.uint8)
+    ch._fp8_stage_stride = 16384
+    ch._pieces_override = pieces
+    ch._pick_pieces = lambda _elems, _bytes: pieces
     ch._use_memop_sync = True
     ch._copy_stream = copy_stream
     ch._flag_stream = flag_stream
@@ -305,10 +308,38 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
         ),
     )
 
-    inp = torch.empty((8, 128), dtype=torch.bfloat16)
+    assert ch.uses_memop_sync is True
+    # 16 rows / 4 ranks = 4 rows/shard, evenly divisible by pieces=1 and pieces=2.
+    inp = torch.empty((16, 128), dtype=torch.bfloat16)
     out = torch.empty_like(inp)
     ch._run_prepared_ring(inp, out)
-    assert waited_events == expected_waits
+
+    expected_main_waits = (
+        []
+        if fp8_mode == "i8_ring"
+        else [k * pieces + p for k in range(3) for p in range(pieces)]
+    )
+    assert main_waits == expected_main_waits
+
+    # Verify cross-stream copy_stream waits:
+    # - Always starts with _input_ready (-1).
+    # - For i8_ring: k=0 waits on _a2a_qdone[p] (3000+p), k=1..5 wait on add_done[p] (2000+p).
+    # - For i8 (AG-only): k=0 waits on nothing extra, k=1..2 wait on add_done[p],
+    #   k=3 (AG start) waits on _ag_ready (-2), k=4..5 wait on add_done[p].
+    if fp8_mode == "i8_ring":
+        expected_copy_waits = (
+            [-1]
+            + [3000 + p for p in range(pieces)]
+            + [2000 + p for _ in range(5) for p in range(pieces)]
+        )
+    else:
+        expected_copy_waits = (
+            [-1]
+            + [2000 + p for _ in range(2) for p in range(pieces)]
+            + [-2 for _ in range(pieces)]
+            + [2000 + p for _ in range(2) for p in range(pieces)]
+        )
+    assert copy_waits == expected_copy_waits
 
     # Verify supports_fused_add_rms_norm and fused epilogue dispatch on i8_ring.
     if fp8_mode == "i8_ring":
@@ -323,30 +354,281 @@ def test_memop_compressed_ring_ag_wait_relaxation_and_fused_rms_dispatch(
         res_out = torch.empty_like(inp)
         norm_out = torch.empty_like(inp)
         state = SimpleNamespace(require_runtime=lambda _r: None)
-        ch._run_prepared_fused_add_rms_norm(
+        got_out, got_res_out = ch._run_prepared_fused_add_rms_norm(
             inp,
             res,
             weight,
-            eps=1e-5,
-            res_out=res_out,
-            norm_out=norm_out,
+            1e-5,
+            out=norm_out,
+            residual_out=res_out,
             round_before_weight=True,
             state=state,
         )
+        assert got_out is norm_out
+        assert got_res_out is res_out
         fused_calls = [op for op in ops if op[0] == "dequant_add_rms_norm_i8"]
-        assert len(fused_calls) == 4  # 1 owner + 3 remote AG shards
-        assert all(rows == 2 for _, rows in fused_calls)
+        assert len(fused_calls) == 4 * pieces  # (1 owner + 3 remote AG shards) * pieces
+        assert all(rows == 4 // pieces for _, rows in fused_calls)
         assert not any(op[0] == "dequant_store_i8" for op in ops)
     else:
         assert ch.supports_fused_add_rms_norm(inp) is False
 
 
-def test_dcp_block_pair_barrier_contains_nanosleep() -> None:
-    import inspect
-    from b12x.comm.pcie import _dcp_cute_common as common
+def test_dma_codec_and_non_codec_grid_clamping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify codec/RMS grids clamp to active SMs up to 188 while non-codec dma_add stays capped at 64."""
+    assert dk._MAX_GRID == 64
+    assert dk._CODEC_MAX_GRID == 188
 
-    src = inspect.getsource(common.block_pair_barrier)
-    assert "_nanosleep(Uint32(1000))" in src
+    for active_sms, expected_cap in ((24, 24), (48, 48), (170, 170), (256, 188)):
+        monkeypatch.setattr(dk, "get_active_sm_count", lambda sms=active_sms: sms)
+        assert dk._grid_for_quant_blocks(10000) == expected_cap
+        assert dk._grid_for_accum_blocks(10000) == expected_cap
+        assert dk._grid_for_rms_rows(10000) == expected_cap
+        # Non-codec _grid_for_packs remains capped at _MAX_GRID = 64.
+        assert dk._grid_for_packs(100000) == 64
+
+    # Small/medium A2A accumulation divides by _WARPS_PER_CTA (8), while sub-warp codecs divide by 16.
+    monkeypatch.setattr(dk, "get_active_sm_count", lambda: 188)
+    assert dk._grid_for_quant_blocks(32) == 2
+    assert dk._grid_for_accum_blocks(32) == 4
+    assert dk._grid_for_rms_rows(17) == 17
+
+    # End-to-end check that DmaKernels.dma_add launches with grid <= 64 even on 188-SM GPUs.
+    recorded_grids: list[int] = []
+    monkeypatch.setattr(dk, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(dk, "_ptr", lambda dtype, addr, align: addr)
+    kernels = dk.DmaKernels(ipc=None)
+    kernels.install(
+        dk.DmaLaunchers(
+            set_flag=lambda *a: None,
+            wait_flag=lambda *a: None,
+            add=(lambda _d, _a, _b, _w, _p, grid, _s: recorded_grids.append(int(grid)),)
+            * 3,
+            wait_add=(),
+        )
+    )
+    large_bf16_elems = 512 * 256 * 8
+    kernels.dma_add(0x1000, 0x2000, 0x3000, large_bf16_elems, 0)
+    assert recorded_grids == [64]
+
+
+def test_dma_fused_add_rms_norm_alignment_aliasing_and_eps_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 16B alignment, aliasing, eps >= 0, and compressed-ring guards raise ValueError."""
+    monkeypatch.setattr(dk, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(dk, "_ptr", lambda dtype, addr, align: addr)
+    launched: list[int] = []
+    kernels = dk.DmaKernels(ipc=None)
+    kernels.install(
+        dk.DmaLaunchers(
+            set_flag=lambda *a: None,
+            wait_flag=lambda *a: None,
+            add=(),
+            wait_add=(),
+            dequant_add_rms_norm_rbw_false=lambda *a: launched.append(0),
+            dequant_add_rms_norm_rbw_true=lambda *a: launched.append(1),
+        )
+    )
+
+    # Misaligned 16-byte BF16 pointers raise ValueError.
+    for idx, label in ((0, "res_out"), (1, "norm_out"), (2, "residual"), (3, "weight")):
+        ptrs = [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000]
+        ptrs[idx] += 2
+        with pytest.raises(ValueError, match=f"16-byte aligned {label}"):
+            kernels.dma_dequant_add_rms_norm_i8(*ptrs, 4, 128, 1e-5, True)
+
+    # Misaligned 4-byte payload raises ValueError; scales must be 4B-aligned for i8/e4m3, 1B allowed for mx.
+    with pytest.raises(ValueError, match="4-byte aligned payload"):
+        kernels.dma_dequant_add_rms_norm_i8(
+            0x1000, 0x2000, 0x3000, 0x4000, 0x5002, 0x6000, 4, 128, 1e-5, True
+        )
+    with pytest.raises(ValueError, match="4-byte aligned scales"):
+        kernels.dma_dequant_add_rms_norm_i8(
+            0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6001, 4, 128, 1e-5, True
+        )
+    kernels.dma_dequant_add_rms_norm_mx(
+        0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6001, 4, 128, 1e-5, False
+    )
+    assert launched == [0]
+
+    # Negative / non-finite eps rejected.
+    for bad_eps in (-1e-5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite non-negative eps"):
+            kernels.dma_dequant_add_rms_norm_i8(
+                0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 4, 128, bad_eps, True
+            )
+
+    # Runtime-level validation in _run_prepared_fused_add_rms_norm.
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev=None: None)
+    ch = object.__new__(pcie_dma.PCIeDmaAllReduce)
+    ch.world_size = 4
+    ch.rank = 0
+    ch.device = torch.device("cpu")
+    ch._closed = False
+    ch.all_reduce_capable = True
+    ch.max_bytes = 64 << 20
+    ch.min_bytes = 0
+    ch.all_reduce_max_bytes = 64 << 20
+    ch.shard_capacity = 16 << 20
+    ch._fp8 = "i8_ring"
+    ch._fp8_stage = torch.empty(4 * 8192, dtype=torch.uint8)
+    ch._fp8_stage_stride = 8192
+    ch._pieces_override = 1
+    ch._use_memop_sync = True
+    called_ring: list[object] = []
+    ch._run_prepared_ring = lambda inp, out, *, fused_rms=None: called_ring.append(
+        fused_rms
+    )
+    state = SimpleNamespace(require_runtime=lambda _r: None)
+
+    # Build guaranteed 16-byte aligned base buffers and 2-byte-shifted misaligned views.
+    def _aligned_bf16(shape: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+        numel = 1
+        for d in shape:
+            numel *= d
+        raw = torch.empty(numel + 16, dtype=torch.bfloat16)
+        offset_elems = ((16 - (raw.data_ptr() % 16)) % 16) // 2
+        aligned = raw[offset_elems : offset_elems + numel].view(*shape)
+        misaligned = raw[offset_elems + 1 : offset_elems + 1 + numel].view(*shape)
+        assert aligned.data_ptr() % 16 == 0
+        assert misaligned.data_ptr() % 16 != 0
+        return aligned, misaligned
+
+    inp, _ = _aligned_bf16((8, 128))
+    res, res_bad = _aligned_bf16((8, 128))
+    out, out_bad = _aligned_bf16((8, 128))
+    res_out, res_out_bad = _aligned_bf16((8, 128))
+    weight, weight_bad = _aligned_bf16((128,))
+
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            res,
+            weight,
+            -1e-6,
+            out=out,
+            residual_out=res_out,
+            round_before_weight=False,
+            state=state,
+        )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            res_bad,
+            weight,
+            1e-5,
+            out=out,
+            residual_out=res_out,
+            round_before_weight=False,
+            state=state,
+        )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            res,
+            weight,
+            1e-5,
+            out=out_bad,
+            residual_out=res_out,
+            round_before_weight=False,
+            state=state,
+        )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            res,
+            weight,
+            1e-5,
+            out=out,
+            residual_out=res_out_bad,
+            round_before_weight=False,
+            state=state,
+        )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            res,
+            weight_bad,
+            1e-5,
+            out=out,
+            residual_out=res_out,
+            round_before_weight=False,
+            state=state,
+        )
+
+    # Aliasing checks: out overlapping residual_out, out overlapping residual, partial residual_out/residual.
+    with pytest.raises(ValueError, match="out and residual_out must not overlap"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            res,
+            weight,
+            1e-5,
+            out=res_out,
+            residual_out=res_out,
+            round_before_weight=False,
+            state=state,
+        )
+    with pytest.raises(ValueError, match="out must not overlap residual"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            res,
+            weight,
+            1e-5,
+            out=res,
+            residual_out=res_out,
+            round_before_weight=False,
+            state=state,
+        )
+    slab, _ = _aligned_bf16((10, 128))
+    with pytest.raises(ValueError, match="may only alias residual exactly"):
+        ch._run_prepared_fused_add_rms_norm(
+            inp,
+            slab[:8],
+            weight,
+            1e-5,
+            out=out,
+            residual_out=slab[2:10],
+            round_before_weight=False,
+            state=state,
+        )
+
+    # Exact in-place residual_out == residual is allowed and returns (out, residual).
+    got_out, got_res_out = ch._run_prepared_fused_add_rms_norm(
+        inp,
+        res,
+        weight,
+        1e-5,
+        out=out,
+        residual_out=res,
+        round_before_weight=True,
+        state=state,
+    )
+    assert got_out is out and got_res_out is res
+    assert len(called_ring) == 1
+
+    # Local guard inside _run_prepared_ring rejects fused_rms when not on a compressed ring.
+    ch_non_ring = object.__new__(pcie_dma.PCIeDmaAllReduce)
+    ch_non_ring.world_size = 4
+    ch_non_ring.rank = 0
+    ch_non_ring.device = torch.device("cpu")
+    ch_non_ring._fp8 = "i8"
+    ch_non_ring._pieces_override = 1
+    ch_non_ring._use_memop_sync = True
+    ch_non_ring._kernels = SimpleNamespace(
+        dma_quant_i8=lambda *a: None,
+        dma_dequant_store_i8=lambda *a: None,
+        dma_dequant_add_quant_i8=lambda *a: None,
+        dma_dequant_add_rms_norm_i8=lambda *a: None,
+    )
+    with pytest.raises(ValueError, match="compressed ring"):
+        ch_non_ring._run_prepared_ring(
+            inp,
+            res_out,
+            fused_rms=(res, weight, res_out, out, 1e-5, False),
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

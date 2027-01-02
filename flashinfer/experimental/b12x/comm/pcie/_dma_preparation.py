@@ -220,20 +220,20 @@ class _DmaExecutionState:
         inp,
         residual,
         weight,
+        epsilon: float = 1e-6,
         *,
-        eps: float,
-        res_out,
-        norm_out,
-        round_before_weight: bool = True,
+        out,
+        residual_out,
+        round_before_weight: bool = False,
     ):
         self._sync_launchers()
         return self.runtime._run_prepared_fused_add_rms_norm(
             inp,
             residual,
             weight,
-            eps=eps,
-            res_out=res_out,
-            norm_out=norm_out,
+            epsilon,
+            out=out,
+            residual_out=residual_out,
             round_before_weight=round_before_weight,
             state=self,
         )

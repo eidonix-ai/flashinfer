@@ -1104,11 +1104,16 @@ def apply_interleaved_mrope_op(
     plan_handle: int = 0,
     q_out_col_offset: int = 0,
 ) -> None:
-    target_q = (
-        q_out[:, :, q_out_col_offset : q_out_col_offset + q_rot.shape[-1]]
-        if q_out_col_offset != 0
-        else q_out
-    )
+    if q_out_col_offset != 0:
+        rope_dim = int(q_rot.shape[-1])
+        if q_out_col_offset < 0 or q_out_col_offset + rope_dim > int(q_out.shape[-1]):
+            raise ValueError(
+                f"q_out_col_offset={q_out_col_offset} + rope_dim={rope_dim} "
+                f"must fit in q_out.shape[-1]={int(q_out.shape[-1])}"
+            )
+        target_q = q_out[..., q_out_col_offset : q_out_col_offset + rope_dim]
+    else:
+        target_q = q_out
     if plan_handle != 0:
         prepared = require_prepared(
             plan_from_handle(plan_handle), _CONTRACT.component_id, q_rot.device
@@ -1188,9 +1193,13 @@ def apply_interleaved_mrope_qk(
     When ``q_out`` (or ``k_out``) is omitted, rotation executes in place into
     ``q_rot`` (or ``k_rot``) with zero allocations. Strided non-contiguous row
     and head layouts (such as ``q[..., -64:]`` or ``q[..., :64]``) are supported
-    directly as long as the innermost dimension has unit stride. Passing a
-    prepared ``plan`` from :func:`plan_mrope` dispatches through the pre-loaded
-    cubin via ``torch.ops.b12x.apply_interleaved_mrope``.
+    directly as long as the innermost dimension has unit stride. When
+    ``q_out_col_offset`` is non-zero, rotated query columns are written into
+    ``q_out[..., q_out_col_offset : q_out_col_offset + q_rot.shape[-1]]`` for
+    both 2D and 3D layouts, avoiding a Python slice or concatenation under
+    ``torch.compile``. Passing a prepared ``plan`` from :func:`plan_mrope`
+    dispatches through the pre-loaded cubin via
+    ``torch.ops.b12x.apply_interleaved_mrope``.
     """
     dst_q = q_rot if q_out is None else q_out
     if k_rot is None:

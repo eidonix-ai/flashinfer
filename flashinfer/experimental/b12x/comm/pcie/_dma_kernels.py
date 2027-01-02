@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -39,6 +40,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_cs_v2_u32 as _st_global_cs_v2_u32,
     st_global_cs_v4_f32 as _st_global_cs_v4_f32,
     st_global_cs_v4_u32 as _st_global_cs_v4_u32,
     st_global_v4_f32,
@@ -60,12 +62,13 @@ from ._dcp_cute_common import _fence_acquire_sys
 
 
 _THREADS = 256
-_MAX_GRID = 188
+_MAX_GRID = 64
 DMA_COPY_MAX_GRID = 128
 _SM_COPY_MAX_GRID = DMA_COPY_MAX_GRID
 DEFAULT_ADD3_LOAD_CS = True
 DEFAULT_ADD3_STORE_CS = True
 _ADD3_MAX_GRID = 188
+_CODEC_MAX_GRID = 188
 _QUANT_BLOCK = 128
 _WARPS_PER_CTA = _THREADS // 32
 _SUBWARPS_PER_CTA = _THREADS // 16
@@ -348,27 +351,6 @@ def _ld_global_cs_v2_u32(addr: Int64, *, loc=None, ip=None) -> tuple[Uint32, Uin
     return (
         Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _st_global_cs_v2_u32(
-    addr: Int64, v0: Uint32, v1: Uint32, *, loc=None, ip=None
-) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int64(addr).ir_value(loc=loc, ip=ip),
-            Uint32(v0).ir_value(loc=loc, ip=ip),
-            Uint32(v1).ir_value(loc=loc, ip=ip),
-        ],
-        "st.global.cs.v2.u32 [$0], {$1, $2};",
-        "l,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
     )
 
 
@@ -2540,8 +2522,8 @@ def _codec_max_grid() -> int:
     try:
         sms = int(get_active_sm_count())
     except (AssertionError, RuntimeError):
-        return _MAX_GRID
-    return max(1, min(_MAX_GRID, sms))
+        return _CODEC_MAX_GRID
+    return max(1, min(_CODEC_MAX_GRID, sms))
 
 
 def _grid_for_quant_blocks(blocks: int) -> int:
@@ -2550,6 +2532,16 @@ def _grid_for_quant_blocks(blocks: int) -> int:
         min(
             _codec_max_grid(),
             (int(blocks) + _SUBWARPS_PER_CTA - 1) // _SUBWARPS_PER_CTA,
+        ),
+    )
+
+
+def _grid_for_accum_blocks(blocks: int) -> int:
+    return max(
+        1,
+        min(
+            _codec_max_grid(),
+            (int(blocks) + _WARPS_PER_CTA - 1) // _WARPS_PER_CTA,
         ),
     )
 
@@ -3017,7 +3009,7 @@ class DmaKernels:
             *(_ptr(_payload_type(codec), address, 4) for address in payloads),
             *(_ptr(_scale_type(codec), address, 4) for address in scales),
             blocks,
-            _grid_for_quant_blocks(blocks),
+            _grid_for_accum_blocks(blocks),
             current_cuda_stream(),
         )
 
@@ -3070,6 +3062,11 @@ class DmaKernels:
     ) -> None:
         rows_i = int(rows)
         hidden_i = int(hidden)
+        eps_f = float(eps)
+        if not (math.isfinite(eps_f) and eps_f >= 0.0):
+            raise ValueError(
+                f"DMA dequant_add_rms_norm requires finite non-negative eps, got {eps!r}"
+            )
         if rows_i <= 0:
             return
         if (
@@ -3081,6 +3078,33 @@ class DmaKernels:
                 f"DMA dequant_add_rms_norm requires hidden divisible by {_QUANT_BLOCK} "
                 f"and <= {_MAX_SMEM_RMS_HIDDEN}, got {hidden_i}"
             )
+        res_out_addr = int(res_out_ptr)
+        norm_out_addr = int(norm_out_ptr)
+        residual_addr = int(residual_ptr)
+        weight_addr = int(weight_ptr)
+        payload_addr = int(payload_ptr)
+        scales_addr = int(scales_ptr)
+        for label, addr in (
+            ("res_out", res_out_addr),
+            ("norm_out", norm_out_addr),
+            ("residual", residual_addr),
+            ("weight", weight_addr),
+        ):
+            if (addr & 15) != 0:
+                raise ValueError(
+                    f"DMA dequant_add_rms_norm requires 16-byte aligned {label} pointer, "
+                    f"got {hex(addr)}"
+                )
+        if (payload_addr & 3) != 0:
+            raise ValueError(
+                f"DMA dequant_add_rms_norm requires 4-byte aligned payload pointer, "
+                f"got {hex(payload_addr)}"
+            )
+        if codec != "mx" and (scales_addr & 3) != 0:
+            raise ValueError(
+                f"DMA dequant_add_rms_norm requires 4-byte aligned scales pointer for "
+                f"codec={codec!r}, got {hex(scales_addr)}"
+            )
         launchers = self._require_launchers()
         raw = (
             launchers.dequant_add_rms_norm_rbw_true
@@ -3090,15 +3114,15 @@ class DmaKernels:
         if raw is None:
             raise RuntimeError("DMA dequant_add_rms_norm launcher was not prepared")
         raw(
-            _ptr(cutlass.BFloat16, res_out_ptr, 16),
-            _ptr(cutlass.BFloat16, norm_out_ptr, 16),
-            _ptr(cutlass.BFloat16, residual_ptr, 16),
-            _ptr(cutlass.BFloat16, weight_ptr, 16),
-            _ptr(_payload_type(codec), payload_ptr, 4),
-            _ptr(_scale_type(codec), scales_ptr, 4),
+            _ptr(cutlass.BFloat16, res_out_addr, 16),
+            _ptr(cutlass.BFloat16, norm_out_addr, 16),
+            _ptr(cutlass.BFloat16, residual_addr, 16),
+            _ptr(cutlass.BFloat16, weight_addr, 16),
+            _ptr(_payload_type(codec), payload_addr, 4),
+            _ptr(_scale_type(codec), scales_addr, 4),
             rows_i,
             hidden_i,
-            float(eps),
+            eps_f,
             _grid_for_rms_rows(rows_i),
             current_cuda_stream(),
         )
