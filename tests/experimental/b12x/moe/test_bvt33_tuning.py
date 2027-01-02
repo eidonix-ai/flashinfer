@@ -450,51 +450,79 @@ def test_bvt33_plan_p8_execution_live_tuning_cuda(tmp_path) -> None:
 
 
 def test_bvt33_tuning_default_in_choices_across_topk_and_efforts() -> None:
-    for dev in (None, _SM121_40, _SM121_48, _SM120_170, _SM120_188):
-        for top_k in (1, 2, 4, 6, 8, 16, 20, 32, 64):
-            for deterministic_prefill in (False, True):
-                for effort in (
-                    AutotuneEffort.OFF.value,
-                    AutotuneEffort.DEFAULT.value,
-                    AutotuneEffort.AUDIT.value,
-                ):
-                    for tokens in (
-                        1,
-                        2,
-                        3,
-                        4,
-                        8,
-                        16,
-                        17,
-                        24,
-                        32,
-                        64,
-                        256,
-                        512,
-                        1024,
-                        2048,
-                        4096,
+    for tile_layout in ("n16k128", "hyb_4x32", "hyb_n32k64"):
+        for dev in (None, _SM121_40, _SM121_48, _SM120_170, _SM120_188):
+            for top_k in (1, 2, 4, 6, 8, 16, 20, 32, 64):
+                for deterministic_prefill in (False, True):
+                    for effort in (
+                        AutotuneEffort.OFF.value,
+                        AutotuneEffort.DEFAULT.value,
+                        AutotuneEffort.AUDIT.value,
                     ):
-                        q = _query(
-                            tokens,
-                            effort=effort,
-                            top_k=top_k,
-                            deterministic_prefill=deterministic_prefill,
-                        )
-                        default_cfg = BVT33_TUNING.default_config(q, dev)
-                        BVT33_TUNING.validate_config(q, default_cfg, dev)
-                        choices = [cfg for _, cfg in BVT33_TUNING.choices(q, dev)]
-                        assert default_cfg in choices, (
-                            dev,
-                            top_k,
-                            deterministic_prefill,
-                            effort,
-                            tokens,
-                            default_cfg,
-                            choices,
-                        )
-                        if deterministic_prefill:
-                            assert all(c.arm != "ws_f32" for c in choices)
+                        for tokens in (
+                            1,
+                            2,
+                            3,
+                            4,
+                            8,
+                            16,
+                            17,
+                            24,
+                            32,
+                            64,
+                            256,
+                            512,
+                            1024,
+                            2048,
+                            4096,
+                        ):
+                            q = _query(
+                                tokens,
+                                effort=effort,
+                                top_k=top_k,
+                                deterministic_prefill=deterministic_prefill,
+                                tile_layout=tile_layout,
+                            )
+                            default_cfg = BVT33_TUNING.default_config(q, dev)
+                            BVT33_TUNING.validate_config(q, default_cfg, dev)
+                            choices = [cfg for _, cfg in BVT33_TUNING.choices(q, dev)]
+                            assert default_cfg in choices, (
+                                tile_layout,
+                                dev,
+                                top_k,
+                                deterministic_prefill,
+                                effort,
+                                tokens,
+                                default_cfg,
+                                choices,
+                            )
+                            if deterministic_prefill:
+                                assert all(c.arm != "ws_f32" for c in choices)
+
+    # Explicitly verify compact/SM121 hyb_n32k64 at tokens <= 2, 24 < routed <= 32
+    # resolves under AutotuneEffort.OFF without ValueError and exposes both m16_4w and dec_n16.
+    for dev in (_SM121_40, _SM121_48):
+        for tokens, top_k in ((1, 32), (2, 16)):
+            q_off = _query(
+                tokens,
+                effort=AutotuneEffort.OFF.value,
+                top_k=top_k,
+                tile_layout="hyb_n32k64",
+                sign_xor_mode="hash_msb_d2",
+            )
+            default_cfg = BVT33_TUNING.default_config(q_off, dev)
+            assert default_cfg.arm == "m16_4w"
+            choices_off = [cfg for _, cfg in BVT33_TUNING.choices(q_off, dev)]
+            assert choices_off == [default_cfg]
+            q_def = _query(
+                tokens,
+                effort=AutotuneEffort.DEFAULT.value,
+                top_k=top_k,
+                tile_layout="hyb_n32k64",
+                sign_xor_mode="hash_msb_d2",
+            )
+            arms_def = {cfg.arm for _, cfg in BVT33_TUNING.choices(q_def, dev)}
+            assert {"dec_n16", "m16_4w"} <= arms_def
 
 
 def test_bvt33_query_distinguishes_all_compile_and_dispatch_spec_fields() -> None:

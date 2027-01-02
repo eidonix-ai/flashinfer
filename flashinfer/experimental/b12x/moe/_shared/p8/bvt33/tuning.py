@@ -332,7 +332,12 @@ def _bvt33_parameter_space(query: Bvt33Query, device) -> ParameterSpace:
     can_dec = (tokens <= 128) and (routed <= _BVT33_DEC_MAX_ROUTES)
     default_noalloc = query.tile_layout == "hyb_n32k64"
 
-    if tokens <= 2 and routed <= 32:
+    small_dec_only_max_r = (
+        _BVT33_COMPACT_HYB_N32K64_REGIME0_MAX_R
+        if query.tile_layout == "hyb_n32k64"
+        else 32
+    )
+    if tokens <= 2 and routed <= small_dec_only_max_r:
         arms: tuple[str, ...] = ("dec_n8", "dec_n16")
     elif tokens <= _BVT33_DEC_RACE_MAX_TOKENS and can_dec:
         arms = ("dec_n8", "dec_n16", "m16_8w", "m16_4w")
