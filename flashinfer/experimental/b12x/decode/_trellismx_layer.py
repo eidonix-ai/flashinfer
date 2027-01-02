@@ -35,6 +35,7 @@ for bit-exact E4M3/FP16 boundary parity across TP4, TP3, TP2, and TP1.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -451,6 +452,9 @@ def _trellismx_output_h512_reduce_and_push_cta(
     direct_bf16_output: cutlass.Constexpr[bool] = False,
 ) -> tuple[Uint32, Uint32, Uint32, Uint32]:
     """Bit-exact P8CoupledTopKSum + [H128 * down_svh] + outer_h512 + Shared + Tile-Pair AR push.
+
+    When ``direct_bf16_output=True``, ``route_output_ptr`` points to a pre-reduced
+    ``[M, hidden_size]`` BF16 tensor (skipping top-k weighted reduction and Hadamard).
 
     Returns ``(p0, p1, p2, p3)`` in warps 0 and 1 (covering tile ``2*cidx`` and
     ``2*cidx + 1``) so zero-barrier PostFfn can proceed directly into
@@ -5192,12 +5196,11 @@ def compile_trellismx_decode_pre_ffn(
             run.measured_blocks_per_sm = bpsm_q
         return bundle.measured_bpsm
 
-    def _ffn_norm_view(scratch: torch.Tensor, rows: int) -> torch.Tensor:
-        return layout.ffn_norm_view(scratch, rows, kernel.hidden_size)
-
     run.kernel = kernel
     run.layout = layout
-    run.ffn_norm_view = _ffn_norm_view
+    run.ffn_norm_view = functools.partial(
+        layout.ffn_norm_view, hidden_size=kernel.hidden_size
+    )
     run.measured_blocks_per_sm = measured_bpsm
     run._refresh_measured_bpsm = _refresh_measured_bpsm
     return attach_programs(run, compiled)
@@ -5233,6 +5236,12 @@ def _compile_trellismx_decode_post_ffn_cubin(
     v9_direct_fp16: bool = False,
     direct_bf16_output: bool = False,
 ):
+    """Compile and return a launcher for ``TrellisMXPostFfnKernel``.
+
+    When ``direct_bf16_output=True``, ``run(..., route_output=...)`` expects a
+    pre-reduced ``[M, hidden_size]`` ``torch.bfloat16`` tensor and skips top-k
+    weighted reduction and Hadamard transforms.
+    """
     eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
         world_size=world_size,
         rank=0,
@@ -5361,6 +5370,12 @@ def compile_trellismx_decode_post_ffn(
     v9_direct_fp16: bool = False,
     direct_bf16_output: bool = False,
 ):
+    """Compile and return a launcher for ``TrellisMXPostFfnKernel``.
+
+    When ``direct_bf16_output=True``, ``run(..., route_output=...)`` expects a
+    pre-reduced ``[M, hidden_size]`` ``torch.bfloat16`` tensor and skips top-k
+    weighted reduction and Hadamard transforms.
+    """
     eff_transport, _, eff_wire_mode = resolve_and_validate_tile_ar_config(
         world_size=world_size,
         rank=rank,
@@ -5536,6 +5551,11 @@ def compile_trellismx_decode_post_ffn(
         ):
             raise ValueError(
                 "TrellisMXPostFfnKernel requires down_svh unless direct_bf16_output=True or v9_direct_fp16=True"
+            )
+        if kernel.direct_bf16_output and route_output.dtype != torch.bfloat16:
+            raise ValueError(
+                "TrellisMXPostFfnKernel direct_bf16_output=True requires "
+                f"bfloat16 route_output, got {route_output.dtype}"
             )
         route_bytes = route_output.numel() * route_output.element_size()
         req_route_bytes = (

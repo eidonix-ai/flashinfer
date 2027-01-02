@@ -157,6 +157,11 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
         and not query.fp16_route_output
     ):
         raise ValueError("p8_input_mode='bvt32_h128' requires fp16_route_output=True")
+    if query.direct_bf16_output and query.backend != "trellismx_p8":
+        raise ValueError(
+            "DecodeLayerQuery direct_bf16_output=True is only supported for "
+            f"backend='trellismx_p8', got {query.backend!r}"
+        )
     if query.backend in ("bvt", "bvt_ffn"):
         if str(query.tile_layout) != "hyb_n32k64":
             raise ValueError(

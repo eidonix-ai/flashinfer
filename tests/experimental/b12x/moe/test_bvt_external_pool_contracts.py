@@ -321,6 +321,18 @@ def test_bvt_multi_atom_contract_and_external_attachment():
     assert att.programs[0] == BVT_MULTI_ATOM_PROGRAM_FACTORY
     att.check_runtime()
 
+    # Single-atom BvtMultiAtomTPMoE([a0]) works cleanly with prepare_bvt_external_experts.
+    multi1 = BvtMultiAtomTPMoE([a0])
+    assert multi1.num_atoms == 1
+    assert multi1.w1_expert_offsets is a0.w1_expert_offsets
+    assert multi1.w2_expert_offsets is a0.w2_expert_offsets
+    prep_m1 = prepare_bvt_external_experts(multi1, top_k=6)
+    att_m1 = bvt_attachment(prep_m1)
+    assert att_m1 is not None
+    assert att_m1.runtime is multi1
+    assert att_m1.programs[0] == BVT_MULTI_ATOM_PROGRAM_FACTORY
+    att_m1.check_runtime()
+
     # In-place 64-bit offsets update (C=2 contiguous atom layout).
     base_gt_4g = (1 << 32) + 8192
     w1_nb = 3686400
@@ -333,12 +345,53 @@ def test_bvt_multi_atom_contract_and_external_attachment():
     assert int(a1.w2_expert_offsets[5].item()) == base_gt_4g + atom_nb + w1_nb
     att.check_runtime()
 
-    # plan_execution builds a valid Plan with BVT_MULTI_ATOM_PROGRAM_FACTORY compile job.
+    # plan_execution builds a valid Plan with BVT_MULTI_ATOM_PROGRAM_FACTORY compile job
+    # and populates num_atoms, external_stream_pool, and dual_atom_max_m on BvtQuery.
     plan = plan_execution(
         experts=prepared, capacity=ExecutionCapacity(max_tokens=16, top_k=6)
     )
     assert plan is not None
     assert plan.query.intermediate_size == 1536
+    assert plan.query.num_atoms == 2
+    assert plan.query.external_stream_pool is True
+    assert plan.query.dual_atom_max_m == 4
+
+    # Distinct declaration keys: dual-atom (num_atoms=2, inter_local=768) vs single-atom
+    # resident (num_atoms=1, intermediate=1536) and external_stream_pool=True vs False.
+    from b12x.moe._shared.p8.bvt.tuning import BVT_TUNING
+
+    a_single_res, meta_single_res = _make_cpu_bvt_atom(
+        experts=384,
+        hidden=4096,
+        inter_local=1536,
+        topk=6,
+        external_stream_pool=False,
+        world_size=1,
+    )
+    a_single_ext, _ = _make_cpu_bvt_atom(
+        experts=384,
+        hidden=4096,
+        inter_local=1536,
+        topk=6,
+        external_stream_pool=True,
+        world_size=1,
+    )
+    from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_bvt32_experts
+
+    plan_res = plan_execution(
+        experts=prepare_trellismx_bvt32_experts(a_single_res, meta_single_res, top_k=6),
+        capacity=ExecutionCapacity(max_tokens=16, top_k=6),
+    )
+    plan_ext = plan_execution(
+        experts=prepare_bvt_external_experts(a_single_ext, top_k=6),
+        capacity=ExecutionCapacity(max_tokens=16, top_k=6),
+    )
+    enc_multi = BVT_TUNING.encode_query(plan.query)
+    enc_res = BVT_TUNING.encode_query(plan_res.query)
+    enc_ext = BVT_TUNING.encode_query(plan_ext.query)
+    assert enc_multi != enc_res
+    assert enc_multi != enc_ext
+    assert enc_res != enc_ext
 
 
 def test_bvt_multi_atom_rejects_mismatched_atoms():
@@ -362,6 +415,136 @@ def test_bvt_multi_atom_rejects_mismatched_atoms():
 
     with pytest.raises(ValueError, match="top_k"):
         prepare_bvt_external_experts(a0, top_k=6)
+
+    with pytest.raises(ValueError, match="routed_scaling_factor"):
+        prepare_bvt_external_experts(a0, top_k=4, routed_scaling_factor=2.5)
+    with pytest.raises(ValueError, match="routed_scaling_factor"):
+        prepare_bvt_external_experts(a0, top_k=4, routed_scaling_factor=float("nan"))
+
+
+def test_bvt_dual_atom_kernel_geometry_validation():
+    for kwargs, match in (
+        ({"experts": 0}, "experts"),
+        ({"experts": 513}, "experts"),
+        ({"topk": 0}, "topk"),
+        ({"hidden": 64}, "hidden"),
+        ({"hidden": 192}, "hidden"),
+        ({"inter": 32}, "inter"),
+        ({"inter": 96}, "inter"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            BvtDualAtomDecodeKernel(**kwargs)
+
+
+def test_bvt_multi_atom_honors_config_arm_m0_and_zero_alloc_route_fallback(
+    monkeypatch,
+):
+    from b12x.moe._shared.p8.bvt.tuning import BvtLaunchConfig
+
+    a0, _ = _make_cpu_bvt_atom(
+        experts=16, hidden=512, inter_local=256, topk=4, external_stream_pool=True
+    )
+    a1, _ = _make_cpu_bvt_atom(
+        experts=16, hidden=512, inter_local=256, topk=4, external_stream_pool=True
+    )
+    multi = BvtMultiAtomTPMoE([a0, a1], dual_atom_max_m=4)
+
+    # Empty batch M=0 returns empty FP16 view without launching any kernels.
+    empty_ids = torch.empty((0, 4), dtype=torch.int32)
+    empty_wts = torch.empty((0, 4), dtype=torch.float32)
+    tiny_scratch = torch.empty((256,), dtype=torch.uint8)
+    r_single, is_fp16_s = a0.run_routed_fc1_fc2(
+        empty_wts, empty_ids, scratch=tiny_scratch
+    )
+    assert r_single.shape == (0, 4, 512) and r_single.dtype == torch.float16
+    assert is_fp16_s is True
+    r_multi, is_fp16_m = multi.run_routed_fc1_fc2(
+        empty_wts, empty_ids, scratch=tiny_scratch
+    )
+    assert r_multi.shape == (0, 4, 512) and r_multi.dtype == torch.float16
+    assert is_fp16_m is True
+
+    # Explicit config.arm overrides dual-atom dispatch even when 1 <= M <= dual_atom_max_m.
+    events: list[str] = []
+
+    def fake_dual(*args, **kwargs):
+        events.append("dual")
+        return args[3]
+
+    def fake_atom_call(idx):
+        def _fn(*args, **kwargs):
+            events.append(f"atom{idx}:{kwargs.get('config')}")
+            return args[3]
+
+        return _fn
+
+    monkeypatch.setattr(multi, "_launch_dual_atom", fake_dual)
+    monkeypatch.setattr(a0, "_run_chunk", fake_atom_call(0))
+    monkeypatch.setattr(a1, "_run_chunk", fake_atom_call(1))
+
+    m = 4
+    x = torch.zeros((m, 512), dtype=torch.bfloat16)
+    ids = torch.zeros((m, 4), dtype=torch.int32)
+    wts = torch.full((m, 4), 0.25, dtype=torch.float32)
+    out = torch.empty((m, 512), dtype=torch.bfloat16)
+    scratch = torch.empty(
+        (multi.scratch_specs(torch.device("cpu"), 8)[0].nbytes,), dtype=torch.uint8
+    )
+
+    for cfg in (None, BvtLaunchConfig(arm="auto"), BvtLaunchConfig(arm="dec_n16")):
+        events.clear()
+        multi(x, wts, ids, out, scratch=scratch, config=cfg)
+        assert events == ["dual"]
+
+    for cfg in (BvtLaunchConfig(arm="m16_4w"), BvtLaunchConfig(arm="m16_8w")):
+        events.clear()
+        multi(x, wts, ids, out, scratch=scratch, config=cfg)
+        assert len(events) == 2
+        assert events[0].startswith("atom0:") and events[1].startswith("atom1:")
+
+    # Fallback run_routed_fc1_fc2 writes directly into scratch without dynamic allocation.
+    m_fb = 6
+    ids_fb = torch.zeros((m_fb, 4), dtype=torch.int32)
+    wts_fb = torch.full((m_fb, 4), 0.25, dtype=torch.float32)
+    scratch_fb = torch.empty(
+        (multi.scratch_specs(torch.device("cpu"), m_fb)[0].nbytes,), dtype=torch.uint8
+    )
+
+    def fake_a0_chunk(*args, **kwargs):
+        out_buf = args[3]
+        assert out_buf is not None
+        out_buf.fill_(1.5)
+        return out_buf
+
+    def fake_a1_routed(*args, **kwargs):
+        return torch.full((m_fb, 4, 512), 2.0, dtype=torch.float16), True
+
+    monkeypatch.setattr(a0, "_run_chunk", fake_a0_chunk)
+    monkeypatch.setattr(a1, "run_routed_fc1_fc2", fake_a1_routed)
+    route_out, fp16_flag = multi.run_routed_fc1_fc2(wts_fb, ids_fb, scratch=scratch_fb)
+    assert fp16_flag is True
+    assert route_out.shape == (m_fb, 4, 512) and route_out.dtype == torch.float16
+    s_lo = scratch_fb.data_ptr()
+    s_hi = s_lo + scratch_fb.numel()
+    assert s_lo <= route_out.data_ptr() < s_hi
+    assert float(route_out[0, 0, 0].item()) == pytest.approx(3.5)
+
+
+def test_trellismx_p8_does_not_eagerly_import_bvt_runtime():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import b12x.moe.fused_moe.trellismx_p8 as m; "
+        "assert 'b12x.moe._shared.p8.bvt.runtime' not in sys.modules; "
+        "cls = getattr(m, 'BvtMultiAtomTPMoE'); "
+        "assert cls.__name__ == 'BvtMultiAtomTPMoE'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_trellismx_pre_post_ffn_world_size_1_bf16_norm_contracts():
@@ -445,6 +628,28 @@ def test_trellismx_pre_post_ffn_world_size_1_bf16_norm_contracts():
         direct_bf16_output=True,
     )
     DECODE_TUNING.validate_query(q, None)
+    assert DECODE_TUNING.query_schema_version == 26
     cfg = DECODE_TUNING.default_config(q, None)
     assert cfg.transport == "bypass"
     DECODE_TUNING.validate_config(q, cfg, None)
+
+    for bad_backend in ("w4a8", "w4a8_ffn", "bvt", "bvt_ffn"):
+        with pytest.raises(ValueError, match="direct_bf16_output"):
+            DECODE_TUNING.validate_query(
+                DecodeLayerQuery(
+                    backend=bad_backend,
+                    hidden_size=4096,
+                    inter_local=576,
+                    experts=384,
+                    top_k=6,
+                    local_groups=2,
+                    rank_dim=1024,
+                    group_width=4096,
+                    shared_inter=768,
+                    world_size=1,
+                    rank=0,
+                    max_tokens=16,
+                    direct_bf16_output=True,
+                ),
+                None,
+            )

@@ -1255,7 +1255,7 @@ def compile_bvt_multi_atom_programs(
     *,
     force_prefill: bool = False,
 ) -> BvtMultiAtomCompiledPrograms:
-    """Compile fused dual-atom decode megakernel plus single-atom fallback/prefill bundle."""
+    """Compile fused dual-atom decode kernel plus single-atom fallback/prefill bundle."""
     atom_progs = compile_bvt_programs(
         spec,
         int(tokens),
@@ -1268,6 +1268,7 @@ def compile_bvt_multi_atom_programs(
     if (
         int(spec.num_atoms) == 2
         and str(spec.tile_layout) == "hyb_n32k64"
+        and spec.arm in ("auto", "dec_n16")
         and (
             spec.w1_sign_xor_mode is None or spec.w1_sign_xor_mode == spec.sign_xor_mode
         )
@@ -1418,7 +1419,29 @@ def bvt_capacity_scratch_nbytes(spec: BvtProgramSpec, tokens: int) -> int:
             spec.topk,
             dual_m,
         )[1]
-        return max(single_nb, dual_nb)
+        multi_route_nb = 0
+        if spec.arm not in ("ws_fp16", "ws_f32"):
+            ro_m = (
+                eff
+                if _needs_full_route_out(spec.route_out_fp16, spec.arm)
+                else min(eff, max(1, int(spec.regime1_max_m)))
+            )
+            ro_single_nb = _bvt_scratch_layout(
+                spec.experts,
+                spec.hidden,
+                spec.intermediate,
+                spec.topk,
+                ro_m,
+                regime1_max_m=spec.regime1_max_m,
+                route_out_fp16=spec.route_out_fp16,
+                arm=spec.arm,
+                include_masked_ids=bool(getattr(spec, "external_stream_pool", False)),
+            )[1]
+            acc_off = (ro_single_nb + BVT32_ARENA_ALIGNMENT - 1) & ~(
+                BVT32_ARENA_ALIGNMENT - 1
+            )
+            multi_route_nb = acc_off + ro_m * spec.topk * spec.hidden * 2
+        return max(single_nb, dual_nb, multi_route_nb)
     return single_nb
 
 
@@ -3030,6 +3053,15 @@ class BvtNativeTPMoE:
         """Stage-2 entry for persistent_decode (returns FP16 [M, topk, H] route_output, True)."""
         del topk_weights
         validate_reserve_sms(reserve_sms)
+        if int(topk_ids.shape[0]) == 0:
+            return (
+                torch.empty(
+                    (0, self.topk, self.hidden),
+                    dtype=torch.float16,
+                    device=self.device,
+                ),
+                True,
+            )
         route_buf = self._run_chunk(
             None,
             topk_ids,
@@ -3351,6 +3383,14 @@ class BvtMultiAtomTPMoE:
         return self.atoms[0].w2_codes
 
     @property
+    def w1_expert_offsets(self) -> torch.Tensor:
+        return self.w1_offsets_atoms[0]
+
+    @property
+    def w2_expert_offsets(self) -> torch.Tensor:
+        return self.w2_offsets_atoms[0]
+
+    @property
     def w1_row_scales(self) -> torch.Tensor:
         return self.w1_scales_atoms[0]
 
@@ -3565,9 +3605,9 @@ class BvtMultiAtomTPMoE:
     def scratch_views(
         self, tokens: int, scratch: torch.Tensor, config=None
     ) -> dict[str, torch.Tensor]:
-        del config
         M = max(1, int(tokens))
-        if self._can_use_dual_atom_kernel(M):
+        eff_spec = self.launch_spec(config)
+        if self._can_use_dual_atom_kernel(M) and eff_spec.arm in ("auto", "dec_n16"):
             offs, req = _bvt_dual_atom_scratch_layout(
                 self.experts, self.hidden, self.inter_local, self.topk, M
             )
@@ -3712,12 +3752,22 @@ class BvtMultiAtomTPMoE:
         """Stage-2 entry for 3-stage persistent_decode (returns FP16 [M, topk, H], True)."""
         validate_reserve_sms(reserve_sms)
         M = int(topk_ids.shape[0])
+        if M == 0:
+            return (
+                torch.empty(
+                    (0, self.topk, self.hidden),
+                    dtype=torch.float16,
+                    device=self.device,
+                ),
+                True,
+            )
         eff_skip_neg = (
             self.external_stream_pool
             if skip_negative_offsets is None
             else bool(skip_negative_offsets)
         )
-        if self._can_use_dual_atom_kernel(M):
+        eff_spec = self.launch_spec(config)
+        if self._can_use_dual_atom_kernel(M) and eff_spec.arm in ("auto", "dec_n16"):
             offs, req = _bvt_dual_atom_scratch_layout(
                 self.experts, self.hidden, self.inter_local, self.topk, M
             )
@@ -3747,19 +3797,57 @@ class BvtMultiAtomTPMoE:
             )
             return route_buf, True
 
-        acc_buf = torch.empty(
-            (M, self.topk, self.hidden), dtype=torch.float16, device=self.device
+        if self.num_atoms == 1:
+            return self.atoms[0].run_routed_fc1_fc2(
+                topk_weights,
+                topk_ids,
+                scratch=scratch,
+                config=config,
+                reserve_sms=reserve_sms,
+                prepacked_input=prepacked_input,
+                skip_negative_offsets=eff_skip_neg,
+            )
+
+        a0 = self.atoms[0]
+        _, single_req = _bvt_scratch_layout(
+            self.experts,
+            self.hidden,
+            self.inter_local,
+            self.topk,
+            M,
+            regime1_max_m=a0.regime1_max_m,
+            route_out_fp16=eff_spec.route_out_fp16,
+            arm=eff_spec.arm,
+            include_masked_ids=(self.external_stream_pool or eff_skip_neg),
         )
-        r0, _ = self.atoms[0].run_routed_fc1_fc2(
-            topk_weights,
+        acc_off = (single_req + BVT32_ARENA_ALIGNMENT - 1) & ~(
+            BVT32_ARENA_ALIGNMENT - 1
+        )
+        acc_nb = M * self.topk * self.hidden * 2
+        total_req = acc_off + acc_nb
+        scratch_nbytes = scratch.numel() * scratch.element_size()
+        if scratch_nbytes < total_req:
+            raise ValueError(
+                f"Bvt multi-atom per-route scratch too small for M={M}: "
+                f"{scratch_nbytes} < {total_req}"
+            )
+        acc_buf = (
+            scratch.view(torch.uint8)[acc_off : acc_off + acc_nb]
+            .view(torch.float16)
+            .view(M, self.topk, self.hidden)
+        )
+        a0._run_chunk(
+            None,
             topk_ids,
+            None,
+            acc_buf,
             scratch=scratch,
+            prepacked_input=prepacked_input,
+            per_route_out=True,
+            skip_negative_offsets=eff_skip_neg,
             config=config,
             reserve_sms=reserve_sms,
-            prepacked_input=prepacked_input,
-            skip_negative_offsets=eff_skip_neg,
         )
-        acc_buf.copy_(r0)
         for atom in self.atoms[1:]:
             ri, _ = atom.run_routed_fc1_fc2(
                 topk_weights,
@@ -3818,15 +3906,11 @@ class BvtMultiAtomTPMoE:
         BvtNativeTPMoE._validate_real_storage_guards(
             x, topk_ids, topk_weights, out, scratch
         )
+        eff_spec = self.launch_spec(config)
         eff_skip_neg = (
             self.external_stream_pool
             if skip_negative_offsets is None
             else bool(skip_negative_offsets)
-        )
-        use_dual = (
-            self._can_use_dual_atom_kernel(M)
-            and force_regime < 0
-            and force_dual_atom is not False
         )
         if force_dual_atom is True and not self._can_use_dual_atom_kernel(M):
             raise ValueError(
@@ -3834,6 +3918,12 @@ class BvtMultiAtomTPMoE:
                 f"and 1 <= M <= {self.dual_atom_max_m}; got num_atoms={self.num_atoms}, "
                 f"tile_layout={self.tile_layout!r}, M={M}"
             )
+        use_dual = (
+            self._can_use_dual_atom_kernel(M)
+            and force_regime < 0
+            and force_dual_atom is not False
+            and (force_dual_atom is True or eff_spec.arm in ("auto", "dec_n16"))
+        )
         if use_dual:
             return self._launch_dual_atom(
                 x,

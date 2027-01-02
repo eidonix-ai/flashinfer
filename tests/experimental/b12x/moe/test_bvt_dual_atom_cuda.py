@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-"""SM120/SM121 CUDA tests for BVT external stream pool and dual-atom decode megakernel."""
+"""SM120/SM121 CUDA tests for BVT external stream pool and dual-atom decode kernel."""
 
 from __future__ import annotations
 
@@ -218,8 +218,8 @@ def test_bvt_external_pool_64bit_offsets_gt_4gib():
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires SM120/SM121 GPU")
-def test_bvt_dual_atom_megakernel_parity_and_prefill():
-    """Verify single-launch dual-atom megakernel parity across M=1..128 + prefill M=256."""
+def test_bvt_dual_atom_kernel_parity_and_prefill():
+    """Verify single-launch dual-atom kernel parity across M=1..128 + prefill M=256."""
     dev = torch.device("cuda", torch.cuda.current_device())
     experts, hidden, inter_local, topk = 18, 1024, 256, 6
     rates = [BVT_RATES[e % len(BVT_RATES)] for e in range(experts)]
@@ -308,6 +308,98 @@ def test_bvt_dual_atom_megakernel_parity_and_prefill():
         assert cos >= 0.99998 and mean_abs <= 1e-2 and max_abs <= 0.25, (
             f"Multi-atom mismatch at M={m}: cos={cos:.6f}, mean_abs={mean_abs:.5f}, max_abs={max_abs:.5f}"
         )
+
+    # Verify explicit config.arm="m16_4w" at M=4 bypasses dual-atom and matches dual-atom output.
+    from b12x.moe._shared.p8.bvt.tuning import BvtLaunchConfig
+
+    g4 = torch.Generator(device=dev).manual_seed(5004)
+    x4 = torch.randn((4, hidden), generator=g4, dtype=torch.bfloat16, device=dev) * 0.5
+    ids4 = torch.stack(
+        [torch.randperm(experts, generator=g4, device=dev)[:topk] for _ in range(4)]
+    ).to(torch.int32)
+    wts4 = torch.softmax(
+        torch.randn((4, topk), generator=g4, dtype=torch.float32, device=dev), dim=-1
+    )
+    y_dual_4 = multi(
+        x4, wts4, ids4, scratch=scratch_dual, config=BvtLaunchConfig(arm="dec_n16")
+    )
+    cfg_m16_4 = BvtLaunchConfig(arm="m16_4w")
+    y_m16_4 = multi(x4, wts4, ids4, scratch=scratch_dual, config=cfg_m16_4)
+    y_m16_4_ref = (
+        a0(x4, wts4, ids4, scratch=scratch_ref, config=cfg_m16_4).float()
+        + a1(x4, wts4, ids4, scratch=scratch_ref, config=cfg_m16_4).float()
+    ).to(torch.bfloat16)
+    torch.cuda.synchronize(dev)
+    cos_m16_ref = float(
+        torch.nn.functional.cosine_similarity(
+            y_m16_4.float().flatten(), y_m16_4_ref.float().flatten(), dim=0
+        ).item()
+    )
+    assert cos_m16_ref >= 0.99998, (
+        f"Explicit m16_4w vs per-atom m16_4w ref mismatch at M=4: cos={cos_m16_ref:.6f}"
+    )
+    cos_arm = float(
+        torch.nn.functional.cosine_similarity(
+            y_dual_4.float().flatten(), y_m16_4.float().flatten(), dim=0
+        ).item()
+    )
+    assert cos_arm >= 0.999, (
+        f"Explicit m16_4w vs dual-atom mismatch at M=4: cos={cos_arm:.6f}"
+    )
+
+    # Verify M=0 empty batch and zero-allocation M=8 run_routed_fc1_fc2 fallback on CUDA.
+    empty_ids = torch.empty((0, topk), dtype=torch.int32, device=dev)
+    empty_wts = torch.empty((0, topk), dtype=torch.float32, device=dev)
+    r0_empty, fp16_e = multi.run_routed_fc1_fc2(
+        empty_wts, empty_ids, scratch=scratch_dual
+    )
+    assert (
+        r0_empty.shape == (0, topk, hidden)
+        and r0_empty.dtype == torch.float16
+        and fp16_e
+    )
+
+    m8 = 8
+    g8 = torch.Generator(device=dev).manual_seed(5008)
+    x8 = torch.randn((m8, hidden), generator=g8, dtype=torch.bfloat16, device=dev) * 0.5
+    ids8 = torch.stack(
+        [torch.randperm(experts, generator=g8, device=dev)[:topk] for _ in range(m8)]
+    ).to(torch.int32)
+    wts8 = torch.softmax(
+        torch.randn((m8, topk), generator=g8, dtype=torch.float32, device=dev), dim=-1
+    )
+    # Prepack input into scratch_dual using a0's prep_a, then compare per-route sum.
+    a0._run_chunk(
+        x8,
+        ids8,
+        None,
+        None,
+        scratch=scratch_dual,
+        prepacked_input=False,
+        per_route_out=True,
+    )
+    r_fb, is_fp16 = multi.run_routed_fc1_fc2(
+        wts8, ids8, scratch=scratch_dual, prepacked_input=True
+    )
+    torch.cuda.synchronize(dev)
+    assert is_fp16 is True
+    assert r_fb.shape == (m8, topk, hidden) and r_fb.dtype == torch.float16
+    s_lo = scratch_dual.data_ptr()
+    s_hi = s_lo + scratch_dual.numel()
+    assert s_lo <= r_fb.data_ptr() < s_hi
+    y_from_routes = (r_fb.float() * wts8.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+    y_ref8 = (
+        a0(x8, wts8, ids8, scratch=scratch_ref).float()
+        + a1(x8, wts8, ids8, scratch=scratch_ref).float()
+    ).to(torch.bfloat16)
+    cos_r = float(
+        torch.nn.functional.cosine_similarity(
+            y_from_routes.float().flatten(), y_ref8.float().flatten(), dim=0
+        ).item()
+    )
+    assert cos_r >= 0.99998, (
+        f"Zero-alloc run_routed_fc1_fc2 M=8 mismatch: cos={cos_r:.6f}"
+    )
 
 
 @pytest.mark.skipif(not _is_sm12x(), reason="Requires SM120/SM121 GPU")
@@ -445,6 +537,27 @@ def test_bvt_dual_atom_hit_miss_two_pass_and_early_exit():
     )
     torch.cuda.synchronize(dev)
     assert torch.equal(sentinel_out, y_single)
+
+    # Empty n_routes=0 launch of BvtMaskInactiveRoutesKernel must be a safe no-op.
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.p8.bvt.dual_atom_decode import (
+        compile_bvt_mask_inactive_program,
+    )
+    from b12x.moe._shared.p8.bvt.runtime import _ptr
+    from cutlass.cutlass_dsl import Int32
+
+    mask_prog = compile_bvt_mask_inactive_program(experts, True, ordinal=dev.index)
+    out_ids_empty = torch.full((4,), 99, dtype=torch.int32, device=dev)
+    mask_prog(
+        _ptr(ids),
+        _ptr(a0.w1_expert_offsets),
+        _ptr(a0.w2_expert_offsets),
+        _ptr(out_ids_empty),
+        Int32(0),
+        current_cuda_stream(),
+    )
+    torch.cuda.synchronize(dev)
+    assert bool((out_ids_empty == 99).all())
 
     # Two-pass split: even experts = Pass 1 hits, odd experts = Pass 2 misses.
     hit_mask = (torch.arange(experts, device=dev) % 2) == 0

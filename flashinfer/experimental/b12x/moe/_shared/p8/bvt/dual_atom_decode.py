@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-CuTeDSL SM120 single-launch fused dual-atom BVT HYB-E4M3 decode megakernel.
+"""Pure-CuTeDSL SM120 single-launch fused dual-atom BVT HYB-E4M3 decode kernel.
 
 Provides:
   - ``BvtMaskInactiveRoutesKernel``: lightweight PDL-ordered route filter for
     single-atom external-stream-pool hit/miss overlap (maps experts with negative
     byte offsets to ``-1`` across Regimes 0, 1, and 2).
   - ``BvtDualAtomDecodeKernel``: single-launch cooperative-free persistent
-    dual-atom decode megakernel for ``LCM=2`` ``hyb_n32k64`` (``1 <= M <= 128``):
+    dual-atom decode kernel for ``LCM=2`` ``hyb_n32k64`` (``1 <= M <= 128``):
       * Full 64-bit ``Int64`` byte addressing into multi-tens-of-GiB external pools.
       * Negative-offset sentinel skipping with instant early exit on 100%-hit
         second passes (zero memory writes when ``accumulate_output=True``).
@@ -265,19 +265,20 @@ class BvtMaskInactiveRoutesKernel:
         n_routes: Int32,
         stream: cuda.CUstream,
     ):
-        grid_x = (n_routes + Int32(255)) >> Int32(8)
-        self.kernel(
-            topk_ids_ptr,
-            w1_offs_ptr,
-            w2_offs_ptr,
-            out_ids_ptr,
-            n_routes,
-        ).launch(
-            grid=(grid_x, 1, 1),
-            block=(256, 1, 1),
-            stream=stream,
-            use_pdl=self.use_pdl,
-        )
+        if n_routes > Int32(0):
+            grid_x = (n_routes + Int32(255)) >> Int32(8)
+            self.kernel(
+                topk_ids_ptr,
+                w1_offs_ptr,
+                w2_offs_ptr,
+                out_ids_ptr,
+                n_routes,
+            ).launch(
+                grid=(grid_x, 1, 1),
+                block=(256, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.kernel
     def kernel(
@@ -312,7 +313,7 @@ class BvtMaskInactiveRoutesKernel:
 
 
 class BvtDualAtomDecodeKernel:
-    """Single-launch cooperative-free persistent dual-atom BVT HYB-E4M3 decode megakernel."""
+    """Single-launch cooperative-free persistent dual-atom BVT HYB-E4M3 decode kernel."""
 
     max_rregcount = 128
 
@@ -340,6 +341,25 @@ class BvtDualAtomDecodeKernel:
         self.topk = int(topk)
         self.hidden = int(hidden)
         self.inter = int(inter)
+        if not (1 <= self.experts <= 512):
+            raise ValueError(
+                f"BvtDualAtomDecodeKernel requires 1 <= experts <= 512, "
+                f"got {self.experts}"
+            )
+        if self.topk < 1:
+            raise ValueError(
+                f"BvtDualAtomDecodeKernel requires topk >= 1, got {self.topk}"
+            )
+        if self.hidden < 128 or self.hidden % 128 != 0:
+            raise ValueError(
+                f"BvtDualAtomDecodeKernel requires hidden >= 128 and "
+                f"hidden % 128 == 0, got {self.hidden}"
+            )
+        if self.inter < 64 or self.inter % 64 != 0:
+            raise ValueError(
+                f"BvtDualAtomDecodeKernel requires inter >= 64 and "
+                f"inter % 64 == 0, got {self.inter}"
+            )
         self.apply_h128_in = bool(apply_h128_in)
         self.apply_h128_mid = bool(apply_h128_mid)
         self.gated = bool(gated)
@@ -1222,7 +1242,7 @@ def query_dual_atom_blocks_per_sm(
     device: torch.device | int | str | None = None,
     stream: object | None = None,
 ) -> int | None:
-    """Query actual ``cuOccupancyMaxActiveBlocksPerMultiprocessor`` for the compiled megakernel."""
+    """Query actual ``cuOccupancyMaxActiveBlocksPerMultiprocessor`` for the compiled kernel."""
     if not torch.cuda.is_initialized():
         return None
     with cuda_device_context(device):

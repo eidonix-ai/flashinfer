@@ -145,6 +145,9 @@ class BvtQuery:
     m16_w1_4w_min_m: int | None = None
     route_out_fp16: bool = False
     deterministic_prefill: bool = False
+    external_stream_pool: bool = False
+    num_atoms: int = 1
+    dual_atom_max_m: int = 4
     io_dtype: str = "bfloat16"
     autotune_effort: str = field(
         default_factory=lambda: capture_autotune_effort().value
@@ -282,6 +285,17 @@ def _effective_regime0_max_r(
     return limit
 
 
+def _is_dual_atom_decode_eligible(query: BvtQuery, tokens: int) -> bool:
+    """Return True when dual-atom persistent decode is eligible for ``(query, tokens)``."""
+    m = int(tokens)
+    return (
+        int(query.num_atoms) == 2
+        and query.tile_layout == "hyb_n32k64"
+        and 1 <= m <= int(query.dual_atom_max_m)
+        and m * int(query.top_k) <= _BVT_DEC_MAX_ROUTES
+    )
+
+
 def _bvt_default_config(query: BvtQuery, device) -> BvtLaunchConfig:
     """Hardware-derived default launch configuration used when tuning is off."""
     tokens = int(query.num_tokens)
@@ -290,6 +304,10 @@ def _bvt_default_config(query: BvtQuery, device) -> BvtLaunchConfig:
     is_hyb_n32k64 = query.tile_layout == "hyb_n32k64"
     default_noalloc = bool(is_hyb_n32k64)
     m16_4w_min = int(query.m16_w1_4w_min_m)
+    if _is_dual_atom_decode_eligible(query, tokens):
+        return BvtLaunchConfig(
+            arm="dec_n16", use_noalloc=default_noalloc, m16_w2_schedule="6c80r"
+        )
     dec_max_r = (
         _BVT_COMPACT_HYB_N32K64_REGIME0_MAX_R
         if (compact and is_hyb_n32k64)
@@ -362,6 +380,8 @@ def _bvt_parameter_space(query: BvtQuery, device) -> ParameterSpace:
     if query.tile_layout != "n16k128":
         # The N=8 W1 kernel only decodes n16k128 codes.
         arms = tuple(a for a in arms if a != "dec_n8")
+    if _is_dual_atom_decode_eligible(query, tokens) and "dec_n16" not in arms:
+        arms = ("dec_n16",) + arms
 
     has_m16 = any(a in ("m16_8w", "m16_4w") for a in arms)
     schedules = tuple(BVT_M16_W2_SCHEDULES) if has_m16 else ("6c80r",)
@@ -421,6 +441,22 @@ def _validate_bvt_query(query, device) -> None:
         raise ValueError(
             f"m16_w1_4w_min_m must be non-negative; got {query.m16_w1_4w_min_m!r}"
         )
+    if type(query.external_stream_pool) is not bool:
+        raise TypeError(
+            "external_stream_pool must be bool; "
+            f"got {type(query.external_stream_pool).__name__}"
+        )
+    if int(query.num_atoms) < 1:
+        raise ValueError(f"num_atoms must be >= 1; got {query.num_atoms!r}")
+    if int(query.intermediate_size) % int(query.num_atoms) != 0:
+        raise ValueError(
+            f"intermediate_size={query.intermediate_size} must be divisible by "
+            f"num_atoms={query.num_atoms}"
+        )
+    if not (1 <= int(query.dual_atom_max_m) <= 128):
+        raise ValueError(
+            f"dual_atom_max_m must be in [1, 128]; got {query.dual_atom_max_m!r}"
+        )
 
 
 def _validate_bvt_config(query, config, device) -> None:
@@ -464,6 +500,8 @@ def _bvt_runtime_auto_arm_for_chunk(
 ) -> str:
     """Resolve the concrete arm that BvtNativeTPMoE._run_chunk launches for arm=auto."""
     M = int(chunk_tokens)
+    if _is_dual_atom_decode_eligible(query, M):
+        return "dec_n16"
     R = M * int(query.top_k)
     eff_regime0_max_r = _effective_regime0_max_r(
         int(query.regime0_max_r),
@@ -490,6 +528,7 @@ def _bvt_runtime_auto_arms_for_compact(
     """Return the distinct concrete arms launched across runtime chunks for arm=auto."""
     tokens = int(query.num_tokens)
     route_out_fp16 = bool(query.route_out_fp16)
+    inter_local = int(query.intermediate_size) // max(1, int(query.num_atoms))
     chunk_tokens = bvt_chunk_tokens(
         regime1_max_m=int(query.regime1_max_m),
         route_out_fp16=route_out_fp16,
@@ -497,7 +536,7 @@ def _bvt_runtime_auto_arms_for_compact(
         arm="auto",
         experts=int(query.num_experts),
         hidden=int(query.hidden_size),
-        intermediate=int(query.intermediate_size),
+        intermediate=inter_local,
         gated=bool(query.gated),
     )
     if tokens <= chunk_tokens:
@@ -552,7 +591,7 @@ def _bvt_equivalence_key(
 
 BVT_TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=1,
+    query_schema_version=2,
     config_schema_version=1,
     candidate_contract_version=2,
     query_fields=frozenset(f.name for f in fields(BvtQuery)),
