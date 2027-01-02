@@ -571,6 +571,39 @@ def test_bvt_query_distinguishes_all_compile_and_dispatch_spec_fields() -> None:
         assert cfg_hyb in hyb_choices
 
 
+def test_bvt_dec_n8_excluded_for_hyb_tile_layouts() -> None:
+    """dec_n8 uses N=8 pair8k tile strides and is invalid on hyb_4x32 / hyb_n32k64."""
+    assert BVT_TUNING.candidate_contract_version >= 2
+    for layout in ("hyb_4x32", "hyb_n32k64"):
+        for tokens in (1, 2, 4, 8, 16):
+            for effort in (AutotuneEffort.DEFAULT, AutotuneEffort.AUDIT):
+                q = _query(
+                    tokens,
+                    top_k=8,
+                    tile_layout=layout,
+                    effort=effort.value,
+                )
+                for dev in (_SM121_48, _SM120_188):
+                    choices = [cfg for _, cfg in BVT_TUNING.choices(q, dev)]
+                    assert choices, f"expected legal candidates for {layout} M={tokens}"
+                    assert all(cfg.arm != "dec_n8" for cfg in choices)
+                    assert any(cfg.arm == "dec_n16" for cfg in choices)
+                    default_cfg = BVT_TUNING.default_config(q, dev)
+                    assert default_cfg.arm != "dec_n8"
+                    assert default_cfg in choices
+                    with pytest.raises(ValueError, match="dec_n8"):
+                        BVT_TUNING.validate_config(
+                            q,
+                            BvtLaunchConfig(arm="dec_n8", use_noalloc=True),
+                            dev,
+                        )
+    # n16k128 retains dec_n8 as a legal Regime-0 candidate at small M.
+    q_n16 = _query(1, top_k=8, tile_layout="n16k128")
+    n16_choices = [cfg for _, cfg in BVT_TUNING.choices(q_n16, _SM120_188)]
+    assert any(cfg.arm == "dec_n8" for cfg in n16_choices)
+    BVT_TUNING.validate_config(q_n16, BvtLaunchConfig(arm="dec_n8"), _SM120_188)
+
+
 def test_bvt_compile_programs_gates_need_prefill_without_cross_spec_bleed(
     monkeypatch,
 ) -> None:
