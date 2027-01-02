@@ -1909,6 +1909,11 @@ class BvtNativeTPMoE:
                 "Bvt arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
                 "disallowed when deterministic_prefill=True"
             )
+        if arm == "dec_n8" and self.tile_layout in ("hyb_4x32", "hyb_n32k64"):
+            raise ValueError(
+                f"Bvt arm 'dec_n8' does not support tile_layout={self.tile_layout!r}; "
+                "use 'dec_n16'"
+            )
         regime = int(force_regime)
         if regime < 0:
             if arm in ("dec_n8", "dec_n16"):
@@ -2001,13 +2006,19 @@ class BvtNativeTPMoE:
             if regime == 0:
                 p_act = sptrs["d_act_raw"]
                 max_n8_r = 32 if compact_sm else 16
-                use_dec_n8 = (
+                if force_dec_n_rep < 0 and self.tile_layout in (
+                    "hyb_4x32",
+                    "hyb_n32k64",
+                ):
+                    raise ValueError(
+                        f"Bvt dec_w1_n8 does not support tile_layout={self.tile_layout!r}"
+                    )
+                use_dec_n8 = self.tile_layout not in ("hyb_4x32", "hyb_n32k64") and (
                     (force_dec_n_rep < 0)
                     or (force_dec_n_rep == 0 and arm == "dec_n8")
                     or (
                         force_dec_n_rep == 0
                         and arm != "dec_n16"
-                        and self.tile_layout not in ("hyb_4x32", "hyb_n32k64")
                         and R <= max_n8_r
                     )
                 )

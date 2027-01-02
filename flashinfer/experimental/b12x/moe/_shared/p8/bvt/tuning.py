@@ -330,6 +330,8 @@ def _bvt_parameter_space(query: BvtQuery, device) -> ParameterSpace:
         arms = tuple(a for a in arms if a != "ws_f32")
     if not query.gated:
         arms = tuple(a for a in arms if a != "m16_8w")
+    if query.tile_layout in ("hyb_4x32", "hyb_n32k64"):
+        arms = tuple(a for a in arms if a != "dec_n8")
 
     has_m16 = any(a in ("m16_8w", "m16_4w") for a in arms)
     schedules = tuple(BVT_M16_W2_SCHEDULES) if has_m16 else ("6c80r",)
@@ -405,6 +407,11 @@ def _validate_bvt_config(query, config, device) -> None:
                 f"BVT arm {config.arm!r} requires tokens <= 128 and routed <= "
                 f"{_BVT_DEC_MAX_ROUTES}; got tokens={tokens}, routed={routed}"
             )
+    if config.arm == "dec_n8" and query.tile_layout in ("hyb_4x32", "hyb_n32k64"):
+        raise ValueError(
+            f"BVT arm 'dec_n8' does not support tile_layout={query.tile_layout!r}; "
+            "use 'dec_n16'"
+        )
     if query.deterministic_prefill and config.arm == "ws_f32":
         raise ValueError(
             "BVT arm ws_f32 uses non-deterministic FP32 atomic scatter and is "
@@ -506,7 +513,7 @@ BVT_TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=1,
     config_schema_version=1,
-    candidate_contract_version=1,
+    candidate_contract_version=2,
     query_fields=frozenset(f.name for f in fields(BvtQuery)),
     config_fields=frozenset(f.name for f in fields(BvtLaunchConfig)),
     encode_query=lambda query: {
