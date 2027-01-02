@@ -169,6 +169,42 @@ def _validate_query(query: DecodeLayerQuery, _device=None) -> None:
                 "sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'), "
                 f"got {query.sign_xor_mode!r}"
             )
+        eff_w1_xor = str(
+            query.sign_xor_mode
+            if query.w1_sign_xor_mode is None
+            else query.w1_sign_xor_mode
+        )
+        eff_w2_xor = str(
+            query.sign_xor_mode
+            if query.w2_sign_xor_mode is None
+            else query.w2_sign_xor_mode
+        )
+        if eff_w1_xor not in ("hash_msb_d2", "pair_msb_swap"):
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt'/'bvt_ffn' requires "
+                "w1_sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'), "
+                f"got {eff_w1_xor!r}"
+            )
+        if eff_w2_xor not in ("hash_msb_d2", "pair_msb_swap"):
+            raise ValueError(
+                "DecodeLayerQuery backend='bvt'/'bvt_ffn' requires "
+                "w2_sign_xor_mode in ('hash_msb_d2', 'pair_msb_swap'), "
+                f"got {eff_w2_xor!r}"
+            )
+        if (query.allow_dual2_w1 or query.allow_dual2_hi_w1) and (
+            eff_w1_xor != "pair_msb_swap"
+        ):
+            raise ValueError(
+                "DecodeLayerQuery allow_dual2_w1=True requires "
+                f"w1_sign_xor_mode='pair_msb_swap', got {eff_w1_xor!r}"
+            )
+        if (query.allow_dual2_w2 or query.allow_dual2_hi_w2) and (
+            eff_w2_xor != "pair_msb_swap"
+        ):
+            raise ValueError(
+                "DecodeLayerQuery allow_dual2_w2=True requires "
+                f"w2_sign_xor_mode='pair_msb_swap', got {eff_w2_xor!r}"
+            )
         if int(query.lut_entries) != 4096:
             raise ValueError(
                 "DecodeLayerQuery backend='bvt'/'bvt_ffn' requires "

@@ -1183,7 +1183,7 @@ def test_decode_layer_query_validates_bvt_fields_and_p8_input_mode() -> None:
     """TUNING.validate_query must fail closed on invalid BVT fields and non-trellismx p8_input_mode."""
     from b12x.decode._tuning import DecodeLayerQuery, TUNING
 
-    # Valid baseline queries pass.
+    # Valid baseline queries pass (including dual-plane per-matrix sign_xor_mode).
     for backend in ("bvt", "bvt_ffn"):
         TUNING.validate_query(
             DecodeLayerQuery(
@@ -1197,11 +1197,31 @@ def test_decode_layer_query_validates_bvt_fields_and_p8_input_mode() -> None:
                 max_tokens=16,
             )
         )
+        TUNING.validate_query(
+            DecodeLayerQuery(
+                backend=backend,
+                hidden_size=5120,
+                inter_local=1152,
+                experts=384,
+                top_k=6,
+                world_size=2,
+                rank=0,
+                max_tokens=16,
+                w1_sign_xor_mode="hash_msb_d2",
+                w2_sign_xor_mode="pair_msb_swap",
+                allow_dual2_w2=True,
+                allow_dual2_hi_w2=True,
+            )
+        )
 
     # Invalid BVT-specific fields fail at plan time.
     for match, overrides in (
         ("tile_layout", {"tile_layout": "n16k128"}),
         ("sign_xor_mode", {"sign_xor_mode": "pair_msb"}),
+        ("w1_sign_xor_mode", {"w1_sign_xor_mode": "pair_msb"}),
+        ("w2_sign_xor_mode", {"w2_sign_xor_mode": "pair_msb"}),
+        ("allow_dual2_w1", {"allow_dual2_w1": True, "w1_sign_xor_mode": "hash_msb_d2"}),
+        ("allow_dual2_w2", {"allow_dual2_w2": True, "w2_sign_xor_mode": "hash_msb_d2"}),
         ("lut_entries", {"lut_entries": 2048}),
         ("rate_k_step", {"rate_k_step": (3, 4, 5, 6, 7, 9)}),
         ("rate_s_bits", {"rate_s_bits": (11, 11, 11, 10, 9)}),

@@ -736,8 +736,8 @@ def test_bvt_general_codebook_contracts_cpu():
     assert c2["activation"] == "gated_relu2" and c2["swiglu_limit"] == 16.0
     assert c1["lut_sha256"] != c2["lut_sha256"]
 
-    # BVT-scoped activation contract: gated_relu2 is rejected by shared non-BVT MoE validators,
-    # while relu2 stays ungated (1*I) & rejected by Bvt.
+    # BVT-scoped gated_relu2 stays out of shared MoE activation sets so non-BVT
+    # MoE paths fail closed instead of silently running SiLU; relu2 stays ungated and rejected by Bvt.
     from b12x.moe._shared.kernels.activations import (
         GATED_MOE_ACTIVATIONS,
         SUPPORTED_MOE_ACTIVATIONS,
@@ -2424,6 +2424,11 @@ def test_bvt_hyb_n32k64_mixed_410bpw_dual_lut_cuda():
         dtype=torch.uint8,
         device=dev,
     )
+    eff_r0_max_r = (
+        min(rt.regime0_max_r, 24)
+        if ((rt.n_sms <= 64) or (getattr(rt, "_device_cc", None) == (12, 1)))
+        else rt.regime0_max_r
+    )
     for m_tok in (1, 2, 4, 16, 128, 320):
         torch.manual_seed(4100 + m_tok)
         x = torch.randn((m_tok, 512), dtype=torch.bfloat16, device=dev) * 0.35
@@ -2437,11 +2442,14 @@ def test_bvt_hyb_n32k64_mixed_410bpw_dual_lut_cuda():
         out = rt(x, wts, ids, scratch=scratch)
         torch.cuda.synchronize()
         assert torch.isfinite(out).all(), f"4.10 bpw mixed M={m_tok} non-finite"
-        ref = _golden_hyb_n32k64_forward_py(rt, x, wts, ids, quantize_mid=(m_tok > 16))
+        in_regime0 = m_tok * 2 <= eff_r0_max_r
+        ref = _golden_hyb_n32k64_forward_py(
+            rt, x, wts, ids, quantize_mid=(not in_regime0)
+        )
         cos = torch.nn.functional.cosine_similarity(
             out.cpu().double().flatten(), ref.double().flatten(), dim=0
         ).item()
-        min_cos = 0.99999 if m_tok <= 16 else 0.99998
+        min_cos = 0.99999 if in_regime0 else 0.99998
         assert cos >= min_cos, f"4.10 bpw mixed M={m_tok}: cos={cos:.7f} < {min_cos}"
 
 
@@ -2478,6 +2486,11 @@ def test_bvt_hyb_n32k64_r550_r600_sfb124_gated_and_ungated_cuda(
         dtype=torch.uint8,
         device=dev,
     )
+    eff_r0_max_r = (
+        min(rt.regime0_max_r, 24)
+        if ((rt.n_sms <= 64) or (getattr(rt, "_device_cc", None) == (12, 1)))
+        else rt.regime0_max_r
+    )
     for m_tok in (1, 4, 16, 128, 320):
         torch.manual_seed(5560 + m_tok + (0 if gated else 100))
         x = torch.randn((m_tok, 512), dtype=torch.bfloat16, device=dev) * 0.35
@@ -2493,11 +2506,14 @@ def test_bvt_hyb_n32k64_r550_r600_sfb124_gated_and_ungated_cuda(
         assert torch.isfinite(out).all(), (
             f"R550/R600 gated={gated} M={m_tok} non-finite"
         )
-        ref = _golden_hyb_n32k64_forward_py(rt, x, wts, ids, quantize_mid=(m_tok > 16))
+        in_regime0 = m_tok * 2 <= eff_r0_max_r
+        ref = _golden_hyb_n32k64_forward_py(
+            rt, x, wts, ids, quantize_mid=(not in_regime0)
+        )
         cos = torch.nn.functional.cosine_similarity(
             out.cpu().double().flatten(), ref.double().flatten(), dim=0
         ).item()
-        min_cos = 0.99999 if m_tok <= 16 else 0.99998
+        min_cos = 0.99999 if in_regime0 else 0.99998
         assert cos >= min_cos, (
             f"R550/R600 gated={gated} M={m_tok}: cos={cos:.7f} < {min_cos}"
         )
